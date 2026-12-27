@@ -383,7 +383,7 @@ pub fn wrap_cli_path(env: &mut EnvMap, shim: &Path) {
     }
 }
 
-fn real_cli() -> Result<PathBuf, String> {
+pub(crate) fn real_cli() -> Result<PathBuf, String> {
     let shim_dir = Path::new(SHIM).parent().unwrap_or(Path::new("/"));
     let shim_real = std::fs::canonicalize(SHIM).ok();
     let not_shim = |p: &Path| {

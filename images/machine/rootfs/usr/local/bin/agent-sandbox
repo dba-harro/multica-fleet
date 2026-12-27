@@ -24,6 +24,8 @@
 #                            else indirect digest+transcript), indirect, summary/transcript (indirect),
 #                            off (no ledger, no handoff)
 #   AGENT_SANDBOX_HANDOFF_DIR  ledger of the runs per workspace/issue (default /data/handoff)
+#   REOPEN_ON_COMMENT        off: no reopen of a done issue by the handoff hooks (default on: a done
+#                            issue of this agent is in_progress during the run, HOME-131)
 #   AGENT_SANDBOX_DEBUG      1: print the bwrap call (no values) to stderr
 set -euo pipefail
 

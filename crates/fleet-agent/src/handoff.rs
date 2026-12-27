@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::clock;
 use crate::omni;
+use crate::reopen;
 
 const MAX_RUNS_DEFAULT: usize = 50;
 const RETENTION_DEFAULT_SECS: u64 = 14 * 86_400;
@@ -1279,6 +1280,8 @@ fn run_push(a: &Args) {
     record.insert("exited_at".into(), json!(clock::utc_z(now)));
     record.insert("exit_code".into(), json!(a.exit_code.unwrap_or(0)));
     record.insert("exited_epoch".into(), json!(now));
+    // Before the (slow) export: the CLI has exited, so the agent's last status write is final.
+    reopen_finish(a, &mut record);
     // The session may still be here; export it before the next task can overwrite state.
     export_artifacts(a, &env, &issue, &mut record);
     let repos = snapshot_repos(a, &issue);
@@ -1289,6 +1292,49 @@ fn run_push(a: &Args) {
         record_error(a, "record-write", &e);
     }
     prune(a, &issue, &env);
+}
+
+// --- reopen a done issue for the run (HOME-131, `crate::reopen`) --------------------------------
+
+/// Task start: carry an unfinished `reopen` of an earlier start of this same task (the daemon
+/// retried the CLI; its exit hook may not have run), else reopen the issue if it is done.
+fn reopen_start(a: &Args, env: &BTreeMap<String, String>, issue: &str) -> Option<Value> {
+    let earlier = std::fs::read_to_string(record_path(a, issue))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("reopen").cloned())
+        .filter(|r| r.get("outcome").is_none());
+    if earlier.is_some() {
+        return earlier;
+    }
+    if !reopen::enabled(env) {
+        return None;
+    }
+    let result = reopen::RealCli::find().and_then(|cli| reopen::start(&cli, issue, &a.agent));
+    match result {
+        Ok(state) => state,
+        Err(e) => {
+            record_error(a, "reopen-start", &e);
+            None
+        }
+    }
+}
+
+/// Task exit: restore the status the start hook changed (see `crate::reopen::finish`).
+fn reopen_finish(a: &Args, record: &mut Map<String, Value>) {
+    let Some(Value::Object(state)) = record.get_mut("reopen") else {
+        return;
+    };
+    if state.contains_key("outcome") {
+        return;
+    }
+    let outcome = reopen::RealCli::find()
+        .and_then(|cli| reopen::finish(&cli, state))
+        .unwrap_or_else(|e| {
+            record_error(a, "reopen-finish", &e);
+            format!("error:{}", e.chars().take(200).collect::<String>())
+        });
+    state.insert("outcome".into(), json!(outcome));
 }
 
 // --- task start (decide direct vs indirect) ----------------------------------------------------
@@ -1681,6 +1727,9 @@ fn run_start(a: &Args) {
     let now = clock::now();
     let mut record = base_record(a, &env, now);
     record.insert("started_epoch".into(), json!(now));
+    if let Some(state) = reopen_start(a, &env, &issue) {
+        record.insert("reopen".into(), state);
+    }
     if let Err(e) = write_json(&record_path(a, &issue), &Value::Object(record)) {
         record_error(a, "record-start-write", &e);
     }

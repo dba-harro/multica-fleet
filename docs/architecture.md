@@ -415,7 +415,20 @@ Multica; the handoff below detects the predecessor run in the workspace and cont
   need the model's window (`--model` argument, Codex `config.toml`,
   the CLI's model catalog, else the `window_of_model` table); when it is unknown the task keeps
   the CLI's default and the env-profile log says so.
-- `AGENT_SANDBOX_HANDOFF=off` disables records/handoff. Task results never fail on handoff errors;
+- **Reopen on comment** (HOME-131, `crates/fleet-agent/src/reopen.rs`, on by default,
+  `REOPEN_ON_COMMENT=off`/`0`/`false`/`no` in the agent profile or `MachineProfile` env turns it
+  off): the same start/exit hooks keep the board true when a comment starts a run on a finished
+  issue. At start, if the issue is in the `done` category and the task's agent is its assignee,
+  `multica issue status <id> in_progress --no-start` (real CLI, task environment); the previous
+  status goes to the run record (`reopen`). At exit, if the issue is still `in_progress` and the
+  run created no sub-issues (the agent only answered), the previous status is put back — a
+  sub-issue goes to `in_review` instead, because `done` would wake its parent again. Any other
+  status the agent (or a person) set is kept; the outcome is recorded as `reopen.outcome`. Not
+  touched: chat runs, issues assigned to someone else (mentions), every status outside `done`
+  (`cancelled` included). A second run on the same issue sees `in_progress` and leaves it; a run
+  that dies before its exit hook leaves `in_progress`. Needs the handoff hooks
+  (`AGENT_SANDBOX_HANDOFF` not `off`); agents on other runtimes keep Multica's default.
+- `AGENT_SANDBOX_HANDOFF=off` disables records/handoff (and reopen on comment). Task results never fail on handoff errors;
   issue comments remain the authoritative history. Tool results, approvals, reasoning and MCP
   runtime state are not carried by OmniSession.
 
