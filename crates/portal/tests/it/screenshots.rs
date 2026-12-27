@@ -116,8 +116,11 @@ async fn kube() -> MockServer {
             "apiVersion": "v1", "kind": "Secret",
             "metadata": {"name": "envp-alice-1", "namespace": "fleet-system"},
             "data": {
-                "gitea.json": enc(json!({"description": "Gitea access", "vars": {"GITEA_URL": "https://git.example", "GITEA_TOKEN": "demo"},
-                                         "secretVars": ["GITEA_TOKEN"], "mcpServers": ["gitea"]})),
+                "gitea.json": enc(json!({"description": "Gitea access", "envSets": ["user-gitea", "team"], "mcpServers": ["gitea"]})),
+                "user-envsets.map": enc(json!({
+                    "gitea": {"description": "My Gitea token", "vars": {"GITEA_URL": "https://git.example", "GITEA_TOKEN": "demo"}},
+                    "build": {"description": "Build settings", "vars": {"CARGO_BUILD_JOBS": "8", "RUST_LOG": "info"}}
+                })),
                 "docs.json": enc(json!({"description": "Docs search", "mcpServers": ["docs"]})),
                 "sub_claude_max.json": enc(json!({"harness": "claude", "vars": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"}})),
                 "sub_codex_team.json": enc(json!({"harness": "codex", "vars": {"OPENAI_API_KEY": "sk-x"}})),

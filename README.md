@@ -48,9 +48,9 @@ Kubernetes resources and keep them in Git.
 |---|---|
 | [![Machine detail: CPU, memory, process and network charts, machine facts and two agent CLIs running with their context-window usage](docs/screenshots/machine.png)](docs/screenshots/machine.png) | [![Agents: two agents working on an issue, with CLI, model, machine, subscription and agent profiles](docs/screenshots/agents.png)](docs/screenshots/agents.png) |
 | **Agent profiles** | **New machine** |
-| [![Agent profiles: own profiles with variables and MCP servers, and a read-only shared profile from the admins](docs/screenshots/agent-profiles.png)](docs/screenshots/agent-profiles.png) | [![New machine: a name and one of the admin-defined machine profiles](docs/screenshots/new-machine.png)](docs/screenshots/new-machine.png) |
+| [![Agent profiles: own profiles with their env sets and MCP servers, and a read-only shared profile from the admins](docs/screenshots/agent-profiles.png)](docs/screenshots/agent-profiles.png) | [![New machine: a name and one of the admin-defined machine profiles](docs/screenshots/new-machine.png)](docs/screenshots/new-machine.png) |
 | **Machine profiles** | |
-| [![Machine profiles: read-only list of the admin-managed profiles with image, runtime class, Docker, egress, CLIs and resources](docs/screenshots/machine-profiles.png)](docs/screenshots/machine-profiles.png) | |
+| [![Machine profiles: read-only list of the admin-managed profiles with image, runtime class, Docker, egress, CLIs and resources](docs/screenshots/machine-profiles.png)](docs/screenshots/machine-profiles.png) | [![Env sets: own env sets with their variables and the profiles using them, and a read-only shared env set with a hidden secret variable](docs/screenshots/env-sets.png)](docs/screenshots/env-sets.png) |
 
 The screenshots show the real portal against mocked Kubernetes, Multica and machine APIs with sample
 data; [docs/development.md](docs/development.md#screenshots) explains how to regenerate them.
