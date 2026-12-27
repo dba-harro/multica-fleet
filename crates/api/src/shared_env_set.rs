@@ -5,9 +5,15 @@
 //! variables themselves; users' own env sets go by `user-<name>`.
 //!
 //! Priority: the env sets of a profile are listed highest priority first. When two of them set
-//! the same variable, the earlier one wins ([`resolve`]); nothing is refused.
+//! the same variable, the earlier one wins ([`resolve`]); nothing is refused. [`expand`] turns a
+//! profile's `envSets` into its variables; the controller writes them as the profile's `vars` for
+//! the machine, the portal shows them on the Agents page.
+//!
+//! Users' own env sets live in the account's profiles Secret under [`USER_ENV_SETS_KEY`]
+//! (`{"<name>": {"description", "vars": {…}}}`, plain values only); that map is not copied to
+//! machines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kube::{CustomResource, ResourceExt};
 use schemars::JsonSchema;
@@ -22,6 +28,8 @@ pub const MAX_VARS: usize = 200;
 pub const MAX_VALUE_BYTES: usize = 16 * 1024;
 /// Most env sets one agent profile picks.
 pub const MAX_PER_PROFILE: usize = 20;
+/// Key of the profiles Secret holding a user's own env sets.
+pub const USER_ENV_SETS_KEY: &str = "user-envsets.map";
 
 #[derive(CustomResource, Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
@@ -72,8 +80,8 @@ pub fn user_name(name: &str) -> String {
     format!("{USER_PREFIX}{name}")
 }
 
-/// Checks variable names and values (plain and secret); shared by env sets and, until they lose
-/// their variables, agent profiles.
+/// Checks variable names and values (plain and secret) of an env set (users' own sets have no
+/// secret variables).
 pub fn validate_vars(
     vars: &BTreeMap<String, String>,
     secret_vars: &BTreeMap<String, SecretVarRef>,
@@ -211,6 +219,113 @@ pub fn resolve<'a>(
     (merged, overridden)
 }
 
+/// A user's own env set (an entry of [`USER_ENV_SETS_KEY`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UserEnvSet {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+}
+
+/// Checks a user's own env set (stored under `name`).
+pub fn validate_user(name: &str, s: &UserEnvSet) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(
+            "name: lowercase letters, digits and `-`, a letter first (at most 30 characters)"
+                .into(),
+        );
+    }
+    validate_vars(&s.vars, &BTreeMap::new())
+}
+
+/// The valid entries of a stored [`USER_ENV_SETS_KEY`] map; anything else is skipped.
+pub fn parse_user_map(raw: &serde_json::Value) -> BTreeMap<String, UserEnvSet> {
+    let mut out = BTreeMap::new();
+    for (name, value) in raw.as_object().into_iter().flatten() {
+        let Ok(s) = serde_json::from_value::<UserEnvSet>(value.clone()) else {
+            continue;
+        };
+        if validate_user(name, &s).is_ok() {
+            out.insert(name.clone(), s);
+        }
+    }
+    out
+}
+
+/// The env set names an agent profile document picks (`envSets`, highest priority first).
+pub fn picks_of(doc: &serde_json::Value) -> Vec<String> {
+    doc["envSets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
+/// The variables an agent profile gets from its env sets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Expanded {
+    /// Variable -> (value, name of the env set it comes from, as picked).
+    pub vars: BTreeMap<String, (String, String)>,
+    /// Variables whose value comes from a Secret (users never see it).
+    pub secret: BTreeSet<String>,
+    /// Variables a lower priority env set sets to another value.
+    pub overridden: Vec<Overridden>,
+}
+
+impl Expanded {
+    /// Just the values.
+    pub fn values(&self) -> BTreeMap<String, String> {
+        self.vars
+            .iter()
+            .map(|(k, (v, _))| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+/// Expands `picks` (highest priority first): `user-<name>` from the user's own sets `user`, plain
+/// names from the valid `shared` sets `groups` may use, with Secret values from `secret`. Names
+/// that are gone or not allowed are skipped.
+pub fn expand(
+    picks: &[String],
+    user: &BTreeMap<String, UserEnvSet>,
+    shared: &[SharedEnvSet],
+    groups: &[String],
+    secret: impl Fn(&SecretVarRef) -> Option<String>,
+) -> Expanded {
+    let allowed = allowed_sets(shared, groups);
+    let mut sources: Vec<(String, BTreeMap<String, String>, BTreeSet<String>)> = vec![];
+    for pick in picks {
+        if sources.iter().any(|(n, _, _)| n == pick) {
+            continue;
+        }
+        if let Some(own) = pick.strip_prefix(USER_PREFIX) {
+            if let Some(s) = user.get(own) {
+                sources.push((pick.clone(), s.vars.clone(), BTreeSet::new()));
+            }
+        } else if let Some(s) = allowed.iter().find(|s| s.name_any() == *pick) {
+            let hidden = s.spec.secret_vars.keys().cloned().collect();
+            sources.push((pick.clone(), set_vars(&s.spec, &secret), hidden));
+        }
+    }
+    let (vars, overridden) = resolve(sources.iter().map(|(n, v, _)| (n.as_str(), v)));
+    let secret = vars
+        .iter()
+        .filter(|(k, (_, from))| {
+            sources
+                .iter()
+                .any(|(n, _, hidden)| n == from && hidden.contains(*k))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    Expanded {
+        vars,
+        secret,
+        overridden,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +426,47 @@ mod tests {
                 winner: "high".into(),
                 loser: "low".into()
             }]
+        );
+    }
+
+    #[test]
+    fn expands_picks_in_priority_order() {
+        let all = [
+            shared(
+                "github",
+                "vars: {GH_HOST: github.com, A: shared}\nsecretVars: {GH_TOKEN: {name: s, key: k}}",
+            ),
+            shared("team", "groups: [dev]\nvars: {T: '1'}"),
+        ];
+        let user = parse_user_map(&serde_json::json!({
+            "ops": {"description": "Ops", "vars": {"A": "mine", "GH_TOKEN": "own"}},
+            "bad": {"vars": {"FLEET_X": "1"}},
+            "Bad": {"vars": {}},
+            "junk": 3,
+        }));
+        assert_eq!(user.keys().collect::<Vec<_>>(), ["ops"]);
+        let picks = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let secret = |r: &SecretVarRef| (r.key == "k").then(|| "tok".to_string());
+        let ex = expand(
+            &picks(&["github", "user-ops", "team", "gone", "user-bad"]),
+            &user,
+            &all,
+            &[],
+            secret,
+        );
+        assert_eq!(ex.vars["A"], ("shared".into(), "github".into()));
+        assert_eq!(ex.vars["GH_TOKEN"], ("tok".into(), "github".into()));
+        assert!(!ex.vars.contains_key("T"), "team is not allowed");
+        assert_eq!(ex.secret, BTreeSet::from(["GH_TOKEN".to_string()]));
+        assert_eq!(ex.overridden.len(), 2);
+        assert_eq!(ex.values()["GH_HOST"], "github.com");
+        // the own set first: its values win and are not secret
+        let ex = expand(&picks(&["user-ops", "github"]), &user, &all, &[], secret);
+        assert_eq!(ex.vars["GH_TOKEN"], ("own".into(), "user-ops".into()));
+        assert!(ex.secret.is_empty());
+        assert_eq!(
+            picks_of(&serde_json::json!({"envSets": ["a", 1, "b"]})),
+            ["a", "b"]
         );
     }
 }

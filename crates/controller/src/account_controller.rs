@@ -74,15 +74,17 @@ async fn sync_copies(account: &Account, ctx: &Ctx, ns: &str) -> Result<Vec<Secre
     let provider_api = Api::<api::PiSharedProvider>::namespaced(ctx.client.clone(), system_ns);
     let shared_api = Api::<api::SharedSkillset>::namespaced(ctx.client.clone(), system_ns);
     let profile_api = Api::<api::SharedAgentProfile>::namespaced(ctx.client.clone(), system_ns);
+    let env_set_api = Api::<api::SharedEnvSet>::namespaced(ctx.client.clone(), system_ns);
     let cache_api = Api::<ConfigMap>::namespaced(ctx.client.clone(), system_ns);
     let lp = ListParams::default();
     let cache_lp =
         ListParams::default().labels(&format!("{}=true", api::shared_skillset::CACHE_LABEL));
-    let (servers, pi_providers, shared_skillsets, shared_profiles, cache_maps) = tokio::try_join!(
+    let (servers, pi_providers, shared_skillsets, shared_profiles, env_sets, cache_maps) = tokio::try_join!(
         server_api.list(&lp),
         provider_api.list(&lp),
         shared_api.list(&lp),
         profile_api.list(&lp),
+        env_set_api.list(&lp),
         cache_api.list(&cache_lp)
     )?;
     let skillset_cache: std::collections::BTreeMap<
@@ -131,12 +133,12 @@ async fn sync_copies(account: &Account, ctx: &Ctx, ns: &str) -> Result<Vec<Secre
             ),
         }
     }
-    // Values of the `secretVars` of the shared agent profiles the account may use; a missing
+    // Values of the `secretVars` of the shared env sets the account may use; a missing
     // Secret/key leaves the variable unset.
     let groups = &account.spec.owner.groups;
     let mut secret_vars = std::collections::BTreeMap::new();
     let mut secrets = std::collections::BTreeMap::new();
-    for p in api::shared_agent_profile::allowed_profiles(&shared_profiles.items, groups) {
+    for p in api::shared_env_set::allowed_sets(&env_sets.items, groups) {
         for r in p.spec.secret_vars.values() {
             if !secrets.contains_key(&r.name) {
                 let data = secret_api.get_opt(&r.name).await?.and_then(|s| s.data);
@@ -151,10 +153,10 @@ async fn sync_copies(account: &Account, ctx: &Ctx, ns: &str) -> Result<Vec<Secre
                 }
                 None => warn!(
                     account = %name,
-                    profile = %p.name_any(),
+                    env_set = %p.name_any(),
                     secret = %r.name,
                     key = %r.key,
-                    "shared agent profile Secret/key is missing"
+                    "shared env set Secret/key is missing"
                 ),
             }
         }
@@ -165,6 +167,7 @@ async fn sync_copies(account: &Account, ctx: &Ctx, ns: &str) -> Result<Vec<Secre
         skillsets: &shared_skillsets.items,
         skillset_cache,
         profiles: &shared_profiles.items,
+        env_sets: &env_sets.items,
         provider_keys: shared_keys,
         secret_vars,
     };
@@ -255,7 +258,7 @@ pub async fn run(ctx: Arc<Ctx>) {
                     .map(|a| kube::runtime::reflector::ObjectRef::<Account>::new(a))
             },
         )
-        // an admin changed an MCP server, Pi shared provider, shared skill set or agent profile: every account's
+        // an admin changed an MCP server, Pi shared provider, shared skill set, agent profile or env set: every account's
         // profiles are resolved again
         .reconcile_all_on(
             watcher(
@@ -300,6 +303,14 @@ pub async fn run(ctx: Arc<Ctx>) {
             .filter_map(|r| async move { r.ok().map(|_| ()) }),
         )
         // an admin changed a shared user group: agents shared with it are applied again
+        .reconcile_all_on(
+            watcher(
+                Api::<api::SharedEnvSet>::namespaced(client.clone(), &system_ns),
+                watcher::Config::default(),
+            )
+            .touched_objects()
+            .filter_map(|r| async move { r.ok().map(|_| ()) }),
+        )
         .reconcile_all_on(
             watcher(
                 Api::<api::SharedUserGroup>::namespaced(client.clone(), &system_ns),

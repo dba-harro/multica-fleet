@@ -95,9 +95,15 @@ async fn kube() -> MockServer {
             "apiVersion": "v1", "kind": "Secret",
             "metadata": {"name": "envp-alice-1", "namespace": "fleet-system"},
             "data": {
-                "gitea.json": enc(json!({"description": "Gitea", "vars": {"X": "1"}, "mcpServers": ["gitea"]})),
-                "other.json": enc(json!({"vars": {"X": "2"}})),
-                "docs.json": enc(json!({"vars": {"Y": "y"}})),
+                "gitea.json": enc(json!({"description": "Gitea", "envSets": ["user-gitea"], "mcpServers": ["gitea"]})),
+                "other.json": enc(json!({"envSets": ["user-other"]})),
+                "docs.json": enc(json!({"envSets": ["user-docs"]})),
+                // the account's own env sets, picked by the profiles above
+                "user-envsets.map": enc(json!({
+                    "gitea": {"vars": {"X": "1"}},
+                    "other": {"vars": {"X": "2"}},
+                    "docs": {"vars": {"Y": "y"}}
+                })),
                 "sub_claude_max.json": enc(json!({"harness": "claude", "vars": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-secret"}})),
                 "sub_codex_cx.json": enc(json!({"harness": "codex", "vars": {"OPENAI_API_KEY": "k"}})),
                 // which agent uses what (the machine looks up MULTICA_AGENT_ID here)

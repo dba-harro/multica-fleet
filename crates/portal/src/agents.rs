@@ -1388,20 +1388,27 @@ async fn env_reveal(
     };
     let (subscription, shared, profiles) = assignment_of(&stored, &id);
     // Secret references that can produce the requested variable: the selected shared provider's
-    // key and the secret variables of this name in the agent's shared profiles (only those the
-    // user's groups may use: `for_agents` lists no others).
+    // key and the secret variables of this name in the shared env sets the agent's profiles pick
+    // (only those the user's groups may use: `for_agents` expands no others).
     let key_ref = shared_key_ref(&providers, &shared, &user.groups);
     let key_var = key_ref.map(|_| api::pi_shared_provider::key_var(&shared));
     let mut refs: Vec<(String, String)> = Vec::new();
     if let Some(r) = key_ref.filter(|_| key_var.as_deref() == Some(f.name.as_str())) {
         refs.push((r.name.clone(), r.key.clone()));
     }
-    for p in api::shared_agent_profile::allowed_profiles(&shared_profiles, &user.groups) {
-        if !profiles.contains(&p.name_any()) {
-            continue;
-        }
-        if let Some(r) = p.spec.secret_vars.get(&f.name) {
-            refs.push((r.name.clone(), r.key.clone()));
+    let allowed_sets = api::shared_env_set::allowed_sets(&shared_profiles.env_sets, &user.groups);
+    for name in &profiles {
+        let picks = stored
+            .get(name)
+            .map(api::shared_env_set::picks_of)
+            .unwrap_or_default();
+        for set in allowed_sets
+            .iter()
+            .filter(|s| picks.contains(&s.name_any()))
+        {
+            if let Some(r) = set.spec.secret_vars.get(&f.name) {
+                refs.push((r.name.clone(), r.key.clone()));
+            }
         }
     }
     let mut values: BTreeMap<(String, String), Option<String>> = BTreeMap::new();

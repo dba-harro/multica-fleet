@@ -123,11 +123,14 @@ own profiles `user-<name>`, like own MCP servers and skill sets.
 **Shared agent profiles.** The admins' `SharedAgentProfile` resources in `fleet-system`
 (`kubectl -n fleet-system get sharedagentprofiles`) are offered to the OIDC groups they list (empty =
 everyone) under their plain name (they cannot start with `user-`). The controller writes each allowed,
-valid one into `env-profiles` as `<name>.json`, with `secretVars` read from Secrets in `fleet-system`
-(a missing Secret/key leaves the variable unset) and its `mcpServers`/`skillsets` resolved with the
-same groups. The Agents dialog lists them next to the own profiles (marked "shared", only value
-fingerprints for the collision check); the agent detail page shows their plain variables and hides
-the `secretVars` values. A profile the user's groups no longer allow is quietly skipped: it is no
+valid one into `env-profiles` as `<name>.json`, with its `envSets` expanded into variables (the
+`SharedEnvSet`s' `secretVars` read from Secrets in `fleet-system`; a missing Secret/key leaves the
+variable unset) and its `mcpServers`/`skillsets` resolved with the same groups. The Agent profiles
+page lists them with the env sets they pick. The Agents dialog lists them next to the own profiles
+(marked "shared", only value fingerprints for the collision check); the agent detail page shows
+their plain variables and hides the `secretVars` values. Users' own profiles get their variables
+the same way, from the env sets they pick (HOME-128): the variables a profile stores itself are
+ignored. A profile the user's groups no longer allow is quietly skipped: it is no
 longer written for the machine and is marked missing ("gone?") on the agent. `mcpServers` only holds *names*: the controller
 resolves them against the `McpServer` resources in `fleet-system` and the account owner's OIDC groups
 (`Account.spec.owner.groups`, refreshed at every login) and writes the full MCP configuration into

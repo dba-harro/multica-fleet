@@ -113,15 +113,22 @@ spec:
 fleet-system describe fss gitdocs` shows the sync conditions and commit.
 
 Shared agent profiles are `SharedAgentProfile` resources in `fleet-system` (`kubectl -n fleet-system
-get sharedagentprofiles`, short `fap`): `spec.description`, `spec.groups` (empty = everyone), `spec.vars`
-(shown to users), `spec.secretVars` (`VAR: {name, key}` of a Secret in `fleet-system`; users only see
-the name), `spec.mcpServers` (admin `McpServer` names) and `spec.skillsets` (`SharedSkillset` names).
-Names are lowercase DNS labels of at most 30 characters and cannot start with `user-` (users' own
-profiles go by `user-<name>`); variables follow the same rules as in users' profiles (no `FLEET_*`,
-`MULTICA_*`, … of the machine). The controller writes each allowed profile into the account's
-`env-profiles` as `<name>.json` with the Secret values filled in (a missing Secret/key leaves the
-variable unset and logs a warning); agents pick them on the Agents page. Changing the resource or one
-of its Secrets reconciles every account.
+get sharedagentprofiles`, short `fap`): `spec.description`, `spec.groups` (empty = everyone),
+`spec.envSets` (`SharedEnvSet` names, highest priority first), `spec.mcpServers` (admin `McpServer`
+names) and `spec.skillsets` (`SharedSkillset` names). Names are lowercase DNS labels of at most 30
+characters and cannot start with `user-` (users' own profiles go by `user-<name>`). Profiles hold
+no variables themselves (HOME-128, no migration: `spec.vars`/`spec.secretVars` of older resources are
+dropped by the API server; move them into a `SharedEnvSet`).
+
+Shared env sets are `SharedEnvSet` resources in `fleet-system` (`kubectl -n fleet-system get
+sharedenvsets`, short `fes`): `spec.description`, `spec.groups` (empty = everyone), `spec.vars` (shown
+to users) and `spec.secretVars` (`VAR: {name, key}` of a Secret in `fleet-system`; users only see the
+name). Names follow the profile rules; variables cannot be ones the machine sets itself (`FLEET_*`,
+`MULTICA_*`, …). The controller expands the env sets a profile picks into the profile's variables in
+the account's `env-profiles` with the Secret values filled in (a missing Secret/key leaves the
+variable unset and logs a warning); when two sets give a variable different values, the one listed
+first wins. Agents pick the profiles on the Agents page. Changing a profile, an env set or one of
+their Secrets reconciles every account.
 
 Shared user groups are `SharedUserGroup` resources in `fleet-system` (`kubectl -n fleet-system get
 sharedusergroups`, short `fug`): `spec.description`, `spec.groups` (OIDC groups whose users may share
@@ -224,14 +231,22 @@ spec:
       Check plan output, state drift and destructive changes.
 ---
 apiVersion: fleet.multica-community.github.io/v1alpha1
+kind: SharedEnvSet
+metadata: {name: gitea, namespace: fleet-system}
+spec:
+  description: Gitea access
+  groups: [developers]                 # empty: every user
+  vars: {GITEA_URL: https://gitea.example}
+  secretVars:
+    GITEA_TOKEN: {name: team-gitea, key: token}   # Secret in fleet-system
+---
+apiVersion: fleet.multica-community.github.io/v1alpha1
 kind: SharedAgentProfile
 metadata: {name: team-gitea, namespace: fleet-system}
 spec:
   description: Gitea access for developers
   groups: [developers]                 # empty: every user
-  vars: {GITEA_URL: https://gitea.example}
-  secretVars:
-    GITEA_TOKEN: {name: team-gitea, key: token}   # Secret in fleet-system
+  envSets: [gitea]                     # highest priority first
   mcpServers: [gitea]
   skillsets: [devops]
 ---

@@ -1,12 +1,10 @@
 //! `SharedAgentProfile`: an agent profile defined by the admins in `fleet-system` and available
-//! read-only to the OIDC groups it lists (empty: everyone), like `SharedSkillset`. It holds plain
-//! variables, variables taken from Secrets in `fleet-system` (`secretVars`), admin `McpServer`
-//! names, `SharedSkillset` names and `SharedEnvSet` names (highest priority first; HOME-128 moves
-//! the variables there). The controller writes the allowed profiles into the account's
-//! `env-profiles` Secret as `<name>.json` (users' own profiles are written as `user-<name>.json`);
-//! the portal only lists them and lets agents pick them.
-
-use std::collections::BTreeMap;
+//! read-only to the OIDC groups it lists (empty: everyone), like `SharedSkillset`. It holds
+//! `SharedEnvSet` names (highest priority first; its variables come only from them, HOME-128),
+//! admin `McpServer` names and `SharedSkillset` names. The controller writes the allowed profiles
+//! into the account's `env-profiles` Secret as `<name>.json` with the env sets expanded into
+//! `vars` (users' own profiles are written as `user-<name>.json`); the portal only lists them and
+//! lets agents pick them.
 
 use kube::{CustomResource, ResourceExt};
 use schemars::JsonSchema;
@@ -16,10 +14,6 @@ use serde_json::{Value, json};
 /// Prefix under which users' own agent profiles are offered to agents and written for the
 /// machine; names of shared profiles cannot start with it.
 pub const USER_PREFIX: &str = "user-";
-/// Most variables (plain and secret together) in one profile, as for users' own profiles.
-pub const MAX_VARS: usize = crate::shared_env_set::MAX_VARS;
-/// Largest variable value, as for users' own profiles.
-pub const MAX_VALUE_BYTES: usize = crate::shared_env_set::MAX_VALUE_BYTES;
 
 #[derive(CustomResource, Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
@@ -44,12 +38,6 @@ pub struct SharedAgentProfileSpec {
     /// OIDC groups whose members may use the profile; empty: every user.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
-    /// Environment variables, shown to users.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vars: BTreeMap<String, String>,
-    /// Environment variables read from Secrets in `fleet-system`; users never see the values.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secret_vars: BTreeMap<String, SecretVarRef>,
     /// Names of admin `McpServer`s (resolved with the user's groups).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
@@ -60,8 +48,6 @@ pub struct SharedAgentProfileSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_sets: Vec<String>,
 }
-
-pub use crate::shared_env_set::SecretVarRef;
 
 /// Agent profile name (users' and shared): a short DNS label.
 pub fn valid_name(n: &str) -> bool {
@@ -97,7 +83,6 @@ pub fn validate(name: &str, s: &SharedAgentProfileSpec) -> Result<(), String> {
             "name: the prefix `{USER_PREFIX}` is reserved for users' own agent profiles"
         ));
     }
-    crate::shared_env_set::validate_vars(&s.vars, &s.secret_vars)?;
     crate::shared_env_set::validate_picks(&s.env_sets, true)?;
     for m in &s.mcp_servers {
         if m.starts_with(USER_PREFIX) {
@@ -130,23 +115,12 @@ pub fn allowed_profiles<'a>(
     list
 }
 
-/// A profile as an entry of the profiles Secret (`{description, vars, mcpServers, skillsets}`,
-/// MCP names not yet resolved). `secret` looks up a Secret key in `fleet-system`; a missing value
-/// leaves the variable unset.
-pub fn profile_doc(
-    s: &SharedAgentProfileSpec,
-    secret: impl Fn(&SecretVarRef) -> Option<String>,
-) -> Value {
-    let mut vars: serde_json::Map<String, Value> =
-        s.vars.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    for (k, r) in &s.secret_vars {
-        if let Some(v) = secret(r) {
-            vars.insert(k.clone(), json!(v));
-        }
-    }
+/// A profile as an entry of the profiles Secret (`{description, envSets, mcpServers, skillsets}`,
+/// env sets not yet expanded into `vars`, MCP names not yet resolved).
+pub fn profile_doc(s: &SharedAgentProfileSpec) -> Value {
     json!({
         "description": s.description,
-        "vars": vars,
+        "envSets": s.env_sets,
         "mcpServers": s.mcp_servers,
         "skillsets": s.skillsets,
     })
@@ -161,10 +135,10 @@ mod tests {
     }
 
     #[test]
-    fn validates_names_vars_and_refs() {
+    fn validates_names_and_refs() {
         let ok = shared(
             "team",
-            "description: Team\ngroups: [dev]\nvars: {FOO: bar}\nsecretVars:\n  TOKEN: {name: s, key: k}\nmcpServers: [docs]\nskillsets: [review]\n",
+            "description: Team\ngroups: [dev]\nenvSets: [github]\nmcpServers: [docs]\nskillsets: [review]\n",
         );
         assert_eq!(validate("team", &ok.spec), Ok(()));
         assert!(allowed(&ok.spec, &["dev".into()]));
@@ -173,46 +147,23 @@ mod tests {
         assert!(validate("Team", &ok.spec).is_err());
         assert!(validate("a_b", &ok.spec).is_err());
         let mut bad = ok.spec.clone();
-        bad.vars.insert("TOKEN".into(), "x".into());
-        assert!(validate("team", &bad).is_err());
-        let mut bad = ok.spec.clone();
-        bad.vars.insert("1X".into(), "x".into());
-        assert!(validate("team", &bad).is_err());
-        let mut bad = ok.spec.clone();
-        bad.vars.insert("FLEET_X".into(), "off".into());
-        assert!(validate("team", &bad).is_err());
-        let mut bad = ok.spec.clone();
-        bad.secret_vars.insert(
-            "K".into(),
-            SecretVarRef {
-                name: "s".into(),
-                key: " ".into(),
-            },
-        );
-        assert!(validate("team", &bad).is_err());
-        let mut bad = ok.spec.clone();
         bad.mcp_servers.push("user-x".into());
         assert!(validate("team", &bad).is_err());
         let mut bad = ok.spec.clone();
         bad.skillsets.push("user-x".into());
         assert!(validate("team", &bad).is_err());
         let mut bad = ok.spec.clone();
-        bad.env_sets = vec!["github".into(), "user-ops".into()];
+        bad.env_sets.push("user-ops".into());
         assert!(validate("team", &bad).is_err());
-        bad.env_sets.pop();
-        assert_eq!(validate("team", &bad), Ok(()));
         assert_eq!(user_name("ops"), "user-ops");
     }
 
     #[test]
-    fn allowed_profiles_and_doc_with_secrets() {
+    fn allowed_profiles_and_doc() {
         let all = [
-            shared("team", "groups: [dev]\nvars: {A: '1'}"),
-            shared(
-                "open",
-                "secretVars: {T: {name: s, key: k}, M: {name: s, key: gone}}",
-            ),
-            shared("broken", "vars: {'': x}"),
+            shared("team", "groups: [dev]\nenvSets: [b, a]"),
+            shared("open", "mcpServers: [docs]"),
+            shared("broken", "envSets: [user-x]"),
         ];
         let names = |g: &[String]| {
             allowed_profiles(&all, g)
@@ -222,9 +173,9 @@ mod tests {
         };
         assert_eq!(names(&["dev".into()]), ["open", "team"]);
         assert_eq!(names(&[]), ["open"]);
-        let doc = profile_doc(&all[1].spec, |r| (r.key == "k").then(|| "secret".into()));
-        assert_eq!(doc["vars"]["T"], "secret");
-        assert!(doc["vars"].get("M").is_none());
-        assert_eq!(doc["mcpServers"], json!([]));
+        let doc = profile_doc(&all[0].spec);
+        assert_eq!(doc["envSets"], json!(["b", "a"]));
+        assert!(doc.get("vars").is_none());
+        assert_eq!(profile_doc(&all[1].spec)["mcpServers"], json!(["docs"]));
     }
 }

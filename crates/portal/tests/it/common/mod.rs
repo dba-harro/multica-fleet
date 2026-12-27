@@ -191,7 +191,7 @@ pub async fn kube_with(items: Vec<Value>, machines: Vec<Value>) -> MockServer {
         ))
         .mount(&s)
         .await;
-    // Shared agent profiles: "teamenv" for everyone (one plain, one secret variable)
+    // Shared agent profiles: "teamenv" for everyone, picking the env set "team"
     Mock::given(method("GET"))
         .and(path(format!("{NS_API}/fleet-system/sharedagentprofiles")))
         .respond_with(list(
@@ -200,6 +200,20 @@ pub async fn kube_with(items: Vec<Value>, machines: Vec<Value>) -> MockServer {
                 "apiVersion": "fleet.multica-community.github.io/v1alpha1",
                 "kind": "SharedAgentProfile",
                 "metadata": {"name": "teamenv", "namespace": "fleet-system"},
+                "spec": {"description": "Team defaults", "envSets": ["team"]}
+            })],
+        ))
+        .mount(&s)
+        .await;
+    // Shared env sets: "team" for everyone (one plain, one secret variable)
+    Mock::given(method("GET"))
+        .and(path(format!("{NS_API}/fleet-system/sharedenvsets")))
+        .respond_with(list(
+            "SharedEnvSetList",
+            vec![json!({
+                "apiVersion": "fleet.multica-community.github.io/v1alpha1",
+                "kind": "SharedEnvSet",
+                "metadata": {"name": "team", "namespace": "fleet-system"},
                 "spec": {
                     "description": "Team defaults",
                     "vars": {"TEAM_URL": "https://team"},

@@ -139,6 +139,8 @@ pub fn env_profiles_secret(
                         api::mcp::USER_MCP_KEY.to_string()
                     } else if n == USER_GROUPS_ENTRY {
                         api::shared_user_group::USER_GROUPS_KEY.to_string()
+                    } else if n == USER_ENV_SETS_ENTRY {
+                        api::shared_env_set::USER_ENV_SETS_KEY.to_string()
                     } else {
                         format!("{n}.json")
                     };
@@ -174,6 +176,8 @@ pub fn profiles_of(s: Option<&Secret>) -> BTreeMap<String, Value> {
                 USER_MCP_ENTRY.to_string()
             } else if k == api::shared_user_group::USER_GROUPS_KEY {
                 USER_GROUPS_ENTRY.to_string()
+            } else if k == api::shared_env_set::USER_ENV_SETS_KEY {
+                USER_ENV_SETS_ENTRY.to_string()
             } else {
                 k.strip_suffix(".json")?.to_string()
             };
@@ -344,6 +348,7 @@ pub fn is_profile(name: &str) -> bool {
         && name != AGENTS_ENTRY
         && name != USER_MCP_ENTRY
         && name != USER_GROUPS_ENTRY
+        && name != USER_ENV_SETS_ENTRY
 }
 
 /// The entry under which [`load_profiles`] returns the account's own MCP servers
@@ -353,6 +358,10 @@ pub const USER_MCP_ENTRY: &str = "@mcp";
 /// The entry under which [`load_profiles`] returns the account's own user groups
 /// (`api::shared_user_group::USER_GROUPS_KEY`, see `crate::groups`).
 pub const USER_GROUPS_ENTRY: &str = "@groups";
+
+/// The entry under which [`load_profiles`] returns the account's own env sets
+/// (`api::shared_env_set::USER_ENV_SETS_KEY`).
+pub const USER_ENV_SETS_ENTRY: &str = "@envsets";
 
 /// The entry under which [`load_profiles`] returns the agents map (`api::AGENTS_MAP_KEY`): which
 /// subscription and profiles each agent uses. Not a valid profile or subscription name.
@@ -545,7 +554,7 @@ async fn render(
         .map(|(n, p)| view(n, p, &mcp, &skillsets))
         .collect();
     let shared = crate::shared_agent_profiles::system_views(
-        &crate::shared_agent_profiles::all(st).await?,
+        &crate::shared_agent_profiles::all(st).await?.profiles,
         &user.groups,
         user.admin,
     );

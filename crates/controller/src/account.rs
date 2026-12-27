@@ -620,42 +620,72 @@ models: [{id: combo-text, name: Text}]
             api::SharedAgentProfile::new(
                 "team",
                 serde_yaml::from_str(
-                    "groups: [dev]\nvars: {A: '1'}\nsecretVars: {T: {name: s, key: k}}\nmcpServers: [docs]\nskillsets: [review]",
+                    "groups: [dev]\nenvSets: [team, github]\nmcpServers: [docs]\nskillsets: [review]",
                 )
                 .unwrap(),
             ),
-            api::SharedAgentProfile::new("bad", serde_yaml::from_str("vars: {FLEET_X: y}").unwrap()),
+            api::SharedAgentProfile::new("bad", serde_yaml::from_str("envSets: [user-x]").unwrap()),
+        ];
+        let env_sets = [
+            api::SharedEnvSet::new(
+                "team",
+                serde_yaml::from_str("vars: {A: '1', H: team}\nsecretVars: {T: {name: s, key: k}}")
+                    .unwrap(),
+            ),
+            api::SharedEnvSet::new(
+                "github",
+                serde_yaml::from_str("groups: [dev]\nvars: {H: github.com}").unwrap(),
+            ),
         ];
         let admin = Admin {
             servers: &servers,
             profiles: &profiles,
+            env_sets: &env_sets,
             secret_vars: BTreeMap::from([(("s".into(), "k".into()), "tok".into())]),
             ..Default::default()
         };
         let data = BTreeMap::from([
             (
                 "team.json".to_string(),
-                ByteString(br#"{"vars":{"B":"2"}}"#.to_vec()),
+                ByteString(
+                    br#"{"vars":{"OLD":"ignored"},"envSets":["user-ops","github"]}"#.to_vec(),
+                ),
             ),
             (
                 "sub_max.json".to_string(),
-                ByteString(br#"{"vars":{}}"#.to_vec()),
+                ByteString(br#"{"vars":{"TOKEN":"sub"}}"#.to_vec()),
+            ),
+            (
+                api::shared_env_set::USER_ENV_SETS_KEY.to_string(),
+                ByteString(br#"{"ops":{"vars":{"B":"2","H":"mine"}}}"#.to_vec()),
             ),
         ]);
         let out = resolve_profiles(Some(&data), &admin, &["dev".into()]);
         let keys: Vec<_> = out.keys().cloned().collect();
         assert_eq!(keys, ["sub_max.json", "team.json", "user-team.json"]);
         let own: serde_json::Value = serde_json::from_slice(&out["user-team.json"].0).unwrap();
-        assert_eq!(own["vars"]["B"], "2");
+        assert_eq!(own["vars"], serde_json::json!({"B": "2", "H": "mine"}));
+        assert!(own.get("envSets").is_none());
+        let sub: serde_json::Value = serde_json::from_slice(&out["sub_max.json"].0).unwrap();
+        assert_eq!(sub["vars"]["TOKEN"], "sub");
         let team: serde_json::Value = serde_json::from_slice(&out["team.json"].0).unwrap();
-        assert_eq!(team["vars"]["A"], "1");
-        assert_eq!(team["vars"]["T"], "tok");
+        assert_eq!(
+            team["vars"],
+            serde_json::json!({"A": "1", "H": "team", "T": "tok"})
+        );
         assert_eq!(team["mcp"]["docs"]["url"], "https://d");
         assert_eq!(team["skillsets"], serde_json::json!(["review"]));
-        // outside the profile's groups: only the own profiles
+        // outside the groups: no shared profile, and the own profile loses the `github` set
         let out = resolve_profiles(Some(&data), &admin, &[]);
         let keys: Vec<_> = out.keys().cloned().collect();
         assert_eq!(keys, ["sub_max.json", "user-team.json"]);
+        let data = BTreeMap::from([(
+            "team.json".to_string(),
+            ByteString(br#"{"envSets":["github"]}"#.to_vec()),
+        )]);
+        let out = resolve_profiles(Some(&data), &admin, &[]);
+        let own: serde_json::Value = serde_json::from_slice(&out["user-team.json"].0).unwrap();
+        assert_eq!(own["vars"], serde_json::json!({}));
     }
 }
 
@@ -1079,16 +1109,38 @@ pub struct Admin<'a> {
     /// Resolved skills of Git-backed `SharedSkillset`s (from the cache ConfigMaps).
     pub skillset_cache: BTreeMap<String, BTreeMap<String, String>>,
     pub profiles: &'a [api::SharedAgentProfile],
+    pub env_sets: &'a [api::SharedEnvSet],
     /// Provider name -> its resolved `apiKeySecretRef` value.
     pub provider_keys: BTreeMap<String, String>,
-    /// (Secret, key) -> value, for the `secretVars` of shared agent profiles.
+    /// (Secret, key) -> value, for the `secretVars` of shared env sets.
     pub secret_vars: BTreeMap<(String, String), String>,
 }
 
+impl Admin<'_> {
+    /// A profile document with its `envSets` expanded into `vars` (the variables of the profile
+    /// itself are ignored: they come only from env sets, HOME-128).
+    fn with_env_sets(
+        &self,
+        mut doc: serde_json::Value,
+        user_sets: &BTreeMap<String, api::shared_env_set::UserEnvSet>,
+        groups: &[String],
+    ) -> serde_json::Value {
+        let picks = api::shared_env_set::picks_of(&doc);
+        let ex = api::shared_env_set::expand(&picks, user_sets, self.env_sets, groups, |r| {
+            self.secret_vars
+                .get(&(r.name.clone(), r.key.clone()))
+                .cloned()
+        });
+        doc["vars"] = json!(ex.values());
+        doc
+    }
+}
+
 /// The agent profiles Secret as machines read it: the user's own profiles as `user-<name>.json`
-/// (subscriptions `sub_<name>.json` keep their name) with their MCP server names resolved from
-/// the `McpServer`s the account may use ([`api::mcp::resolve_profile`]), one `<name>.json` per
-/// allowed `SharedAgentProfile`, the generated Pi/OMP model catalogs (`pi-providers`,
+/// (subscriptions `sub_<name>.json` keep their name) with their env sets expanded into `vars`
+/// ([`api::shared_env_set::expand`]) and their MCP server names resolved from the `McpServer`s
+/// the account may use ([`api::mcp::resolve_profile`]), one `<name>.json` per allowed
+/// `SharedAgentProfile` (resolved the same way), the generated Pi/OMP model catalogs (`pi-providers`,
 /// `omp-providers`), one `shared_<name>.json` profile per allowed `PiSharedProvider` (the selected
 /// provider's key is delivered to its tasks through that profile) and the allowed
 /// `SharedSkillset`s (`shared-skillsets`).
@@ -1106,6 +1158,11 @@ pub fn resolve_profiles(
         .and_then(|v| serde_json::from_slice(&v.0).ok())
         .map(|raw| api::mcp::parse_user_map(&raw))
         .unwrap_or_default();
+    let user_sets = data
+        .and_then(|d| d.get(api::shared_env_set::USER_ENV_SETS_KEY))
+        .and_then(|v| serde_json::from_slice(&v.0).ok())
+        .map(|raw| api::shared_env_set::parse_user_map(&raw))
+        .unwrap_or_default();
     let mut out: BTreeMap<String, ByteString> = data
         .into_iter()
         .flatten()
@@ -1116,6 +1173,9 @@ pub fn resolve_profiles(
             if k == api::shared_user_group::USER_GROUPS_KEY {
                 return None; // read by the agent sharing sync, not for the machine
             }
+            if k == api::shared_env_set::USER_ENV_SETS_KEY {
+                return None; // expanded into the profiles below, not for the machine
+            }
             if k == api::AGENTS_MAP_KEY {
                 return Some((k.clone(), v.clone())); // copied as is
             }
@@ -1125,24 +1185,24 @@ pub fn resolve_profiles(
             if k == api::SHARED_SKILLSETS_KEY {
                 return None; // always replaced by the resolved shared skill sets below
             }
-            let doc: serde_json::Value = serde_json::from_slice(&v.0).ok()?;
-            let out = api::mcp::resolve_profile(&doc, servers, &user_servers, groups);
+            let mut doc: serde_json::Value = serde_json::from_slice(&v.0).ok()?;
             let key = match k.strip_suffix(".json") {
                 Some(stem) if !stem.starts_with("sub_") && !stem.starts_with("shared_") => {
+                    doc = admin.with_env_sets(doc, &user_sets, groups);
                     format!("{}.json", api::shared_agent_profile::user_name(stem))
                 }
                 _ => k.clone(),
             };
+            let out = api::mcp::resolve_profile(&doc, servers, &user_servers, groups);
             Some((key, ByteString(out.to_string().into_bytes())))
         })
         .collect();
     for p in api::shared_agent_profile::allowed_profiles(admin.profiles, groups) {
-        let doc = api::shared_agent_profile::profile_doc(&p.spec, |r| {
-            admin
-                .secret_vars
-                .get(&(r.name.clone(), r.key.clone()))
-                .cloned()
-        });
+        let doc = admin.with_env_sets(
+            api::shared_agent_profile::profile_doc(&p.spec),
+            &BTreeMap::new(),
+            groups,
+        );
         let doc = api::mcp::resolve_profile(&doc, servers, &BTreeMap::new(), groups);
         out.insert(
             format!("{}.json", kube::ResourceExt::name_any(p)),

@@ -104,8 +104,7 @@
       <div class="item-main">
         <div class="item-title"><strong>{{ p.name }}</strong>{% if !p.description.is_empty() %} <span class="hint">{{ p.description }}</span>{% endif %}</div>
         <div class="item-meta">
-          {% for (k, v) in p.vars %}<span class="tag tag-var" title="{{ v }}"><code>{{ k }}</code></span>{% endfor %}
-          {% for (k, from) in p.secret_vars %}<span class="tag tag-var" title="from {{ from }}, hidden"><code>{{ k }}</code> 🔒</span>{% endfor %}
+          {% for e in p.env_sets %}<span class="tag tag-var" title="env set (highest priority first)">$ {{ e }}</span>{% endfor %}
           {% for m in p.mcp %}<span class="tag tag-mcp" title="MCP server">⚡ {{ m }}</span>{% endfor %}
           {% for k in p.skillsets %}<span class="tag" title="skill set">✦ {{ k }}</span>{% endfor %}
         </div>

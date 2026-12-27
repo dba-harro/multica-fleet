@@ -545,11 +545,11 @@ async fn agent_profiles() {
     assert!(body.contains(r#"name="skillset:team""#), "{body}");
     assert!(!body.contains(r#"name="skillset:devops""#), "{body}");
     assert!(!body.contains(r#"name="skillset:broken""#), "{body}");
-    // the admins' shared agent profiles are listed read-only, secret variables by name only
+    // the admins' shared agent profiles are listed read-only with the env sets they pick
     assert!(
         body.contains("Shared agent profiles")
             && body.contains("<strong>teamenv</strong>")
-            && body.contains("<code>TEAM_TOKEN</code> 🔒"),
+            && body.contains("$ team"),
         "{body}"
     );
     // variables use the key/value editor; there is no separate Claude token form
