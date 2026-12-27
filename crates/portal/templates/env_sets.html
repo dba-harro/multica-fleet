@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Env sets · {{ crate::app_name() }}{% endblock %}
+{% block page %}env-sets{% endblock %}
+{% block nav %}{% include "_nav.html" %}{% endblock %}
+{% import "_kv.html" as kv %}
+
+{% macro set_form(s, editing, csrf) %}
+<form method="post" action="/env-sets" class="modal-card">
+  <header class="modal-head">
+    <h2>{% if editing %}Edit env set <code>{{ s.name }}</code>{% else %}Add env set{% endif %}</h2>
+    <button type="button" class="icon-button" data-close-dialog aria-label="Close">×</button>
+  </header>
+  <div class="modal-body stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if editing %}<input type="hidden" name="editing" value="1"><input type="hidden" name="name" value="{{ s.name }}">{% else %}
+    <label>Name <small>lowercase, digits, -; picked in agent profiles as <code>user-&lt;name&gt;</code></small>
+      <input name="name" value="{{ s.name }}" required maxlength="30" pattern="[a-z]([a-z0-9-]*[a-z0-9])?"></label>{% endif %}
+    <label>Description <input name="description" value="{{ s.description }}" maxlength="200"></label>
+    {% call kv::kv_editor("vars", s.vars_text, "Variables", "tokens, API keys, settings") %}{% endcall %}
+  </div>
+  <footer class="modal-foot">
+    <button type="button" class="secondary" data-close-dialog>Cancel</button>
+    <button type="submit">{% if editing %}Save{% else %}Add{% endif %}</button>
+  </footer>
+</form>
+{% endmacro %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Env sets</h1>
+    <p>Named sets of environment variables. Pick them in an <a href="/agent-profiles">agent profile</a> (yours are named <code>user-…</code>), highest priority first: when two sets give a variable different values, the one listed first wins.
+    Below, the env sets the admins configured for the whole fleet.</p>
+  </div>
+  <div class="actions"><button type="button" data-open-dialog="envset-new">+ Add env set</button></div>
+</div>
+{% if let Some(e) = error %}<div class="alert alert-error" role="alert"><p>{{ e }}</p></div>{% endif %}
+
+<section class="card">
+  <div class="card-header"><h2>Your env sets</h2><span class="count">{{ sets.len() }}</span></div>
+  {% if sets.is_empty() %}
+  <div class="empty-state"><h3>No env sets yet</h3><p>Add tokens, API keys or settings once and pick them in your agent profiles.</p></div>
+  {% else %}
+  <div class="table-wrap">
+  <table class="machines">
+    <thead><tr><th>Name</th><th>Description</th><th>Variables</th><th>Used by</th><th></th></tr></thead>
+    <tbody>
+    {% for s in sets %}
+      <tr>
+        <td><strong>{{ s.full }}</strong></td>
+        <td>{{ s.description }}</td>
+        <td>{% for k in s.var_names %}<span class="tag tag-var"><code>{{ k }}</code></span> {% else %}<span class="hint">none</span>{% endfor %}</td>
+        <td>{% for p in s.used_by %}<span class="tag">{{ p }}</span> {% else %}<span class="hint">no profile</span>{% endfor %}</td>
+        <td class="actions end">
+          <button type="button" class="secondary" data-open-dialog="envset-edit-{{ s.name }}">Edit</button>
+          <form method="post" action="/env-sets/{{ s.name }}/delete" data-confirm="Delete env set {{ s.full }}? Agent profiles stop using it."><input type="hidden" name="csrf" value="{{ user.csrf }}"><button class="secondary danger" type="submit">Delete</button></form>
+          <dialog id="envset-edit-{{ s.name }}" class="modal">{% call set_form(s, true, user.csrf) %}{% endcall %}</dialog>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-header"><h2>Shared env sets</h2><span class="count">{{ system.len() }}</span></div>
+  <div class="card-body"><p class="hint">Configured by the admins (read-only); values of 🔒 variables stay hidden.{% if user.admin %} As an admin you see all of them; {% else %} Only the ones available to you are shown. {% endif %}Pick them in an agent profile.</p></div>
+  {% if system.is_empty() %}
+  <div class="empty-state"><h3>None available</h3></div>
+  {% else %}
+  <div class="table-wrap">
+  <table class="machines">
+    <thead><tr><th>Name</th><th>Description</th><th>Variables</th><th>Groups</th><th>Available to you</th></tr></thead>
+    <tbody>
+    {% for s in system %}
+      <tr>
+        <td><strong>{{ s.name }}</strong></td>
+        <td>{{ s.description }}</td>
+        <td>{% for (k, v) in s.vars %}<span class="tag tag-var" title="{{ v }}"><code>{{ k }}</code></span> {% endfor %}{% for k in s.secret_vars %}<span class="tag tag-var" title="hidden"><code>{{ k }}</code> 🔒</span> {% endfor %}</td>
+        <td>{% for g in s.groups %}<span class="tag">{{ g }}</span> {% else %}<span class="hint">everyone</span>{% endfor %}</td>
+        <td>{% if s.available %}<span class="badge ok">yes</span>{% else %}{% match s.valid %}{% when Err with (e) %}<span class="badge bad" title="{{ e }}">invalid</span>{% when Ok with (_v) %}<span class="badge idle">no</span>{% endmatch %}{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
+
+<dialog id="envset-new" class="modal"{% if error.is_some() && !editing %} data-open-on-load{% endif %}>{% call set_form(form, false, user.csrf) %}{% endcall %}</dialog>
+{% if error.is_some() && editing %}<dialog id="envset-retry" class="modal" data-open-on-load>{% call set_form(form, true, user.csrf) %}{% endcall %}</dialog>{% endif %}
+{% endblock %}

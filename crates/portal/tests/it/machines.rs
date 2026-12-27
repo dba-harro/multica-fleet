@@ -636,6 +636,87 @@ async fn agent_profiles() {
 }
 
 #[tokio::test]
+async fn env_sets_page() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let k = kube(vec![]).await;
+    let s = alice();
+    let (st, _, body) = call(app(&k.uri()), get("/env-sets", &s)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("No env sets yet") && body.contains("data-kv"),
+        "{body}"
+    );
+    // the shared set lists its secret variable by name only
+    assert!(
+        body.contains("<strong>team</strong>")
+            && body.contains("<code>TEAM_TOKEN</code> 🔒")
+            && body.contains(r#"title="https://team""#),
+        "{body}"
+    );
+    let (st, _, body) = call(
+        app(&k.uri()),
+        post("/env-sets", &s, "name=ops&vars=MULTICA_TOKEN%3Dx"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("set by the machine itself") && body.contains("data-open-on-load"));
+    assert!(common::applied(&k).await.is_empty());
+    let (st, loc, _) = call(
+        app(&k.uri()),
+        post(
+            "/env-sets",
+            &s,
+            "name=ops&description=Ops&vars=%23+note%0AGH_TOKEN%3Dt",
+        ),
+    )
+    .await;
+    assert_eq!(
+        (st, loc.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/env-sets"))
+    );
+    let applied = common::applied(&k).await;
+    let sets = decode(&applied[0].1["data"]["user-envsets.map"]);
+    assert_eq!(
+        sets,
+        json!({"ops": {"description": "Ops", "vars": {"GH_TOKEN": "t"}}})
+    );
+
+    // deleting a set removes it from the profiles that pick it
+    use base64::Engine;
+    let enc =
+        |v: serde_json::Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
+    let k = kube(vec![]).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/namespaces/fleet-system/secrets/envp-alice-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "envp-alice-1", "namespace": "fleet-system"},
+            "data": {
+                "ai.json": enc(json!({"envSets": ["user-ops", "team"]})),
+                "user-envsets.map": enc(json!({"ops": {"vars": {"A": "1"}}, "dev": {"vars": {}}}))
+            }
+        })))
+        .with_priority(1)
+        .mount(&k)
+        .await;
+    let (_, _, body) = call(app(&k.uri()), get("/env-sets", &s)).await;
+    assert!(
+        body.contains("<strong>user-ops</strong>") && body.contains(">ai</span>"),
+        "{body}"
+    );
+    let (st, _, _) = call(app(&k.uri()), post("/env-sets/ops/delete", &s, "")).await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let applied = common::applied(&k).await;
+    let data = &applied[0].1["data"];
+    assert_eq!(decode(&data["ai.json"])["envSets"], json!(["team"]));
+    assert_eq!(
+        decode(&data["user-envsets.map"]),
+        json!({"dev": {"vars": {}}})
+    );
+}
+
+#[tokio::test]
 async fn subscriptions() {
     let k = kube(vec![common::machine("web", "Online", false, &[])]).await;
     let s = alice();
