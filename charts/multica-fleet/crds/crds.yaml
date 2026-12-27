@@ -1120,6 +1120,11 @@ spec:
               description:
                 description: One line shown to users.
                 type: string
+              envSets:
+                description: Names of `SharedEnvSet`s, highest priority first (resolved with the user's groups).
+                items:
+                  type: string
+                type: array
               groups:
                 description: 'OIDC groups whose members may use the profile; empty: every user.'
                 items:
@@ -1158,6 +1163,71 @@ spec:
         required:
         - spec
         title: SharedAgentProfile
+        type: object
+    served: true
+    storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sharedenvsets.fleet.multica-community.github.io
+spec:
+  group: fleet.multica-community.github.io
+  names:
+    categories:
+    - fleet
+    kind: SharedEnvSet
+    plural: sharedenvsets
+    shortNames:
+    - fes
+    singular: sharedenvset
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.description
+      name: Description
+      type: string
+    - jsonPath: .spec.groups
+      name: Groups
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for SharedEnvSetSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              description:
+                description: One line shown to users.
+                type: string
+              groups:
+                description: 'OIDC groups whose members may use the env set; empty: every user.'
+                items:
+                  type: string
+                type: array
+              secretVars:
+                additionalProperties:
+                  description: Secret key in `fleet-system` holding a variable's value.
+                  properties:
+                    key:
+                      type: string
+                    name:
+                      type: string
+                  required:
+                  - key
+                  - name
+                  type: object
+                description: Environment variables read from Secrets in `fleet-system`; users never see the values.
+                type: object
+              vars:
+                additionalProperties:
+                  type: string
+                description: Environment variables, shown to users.
+                type: object
+            type: object
+        required:
+        - spec
+        title: SharedEnvSet
         type: object
     served: true
     storage: true

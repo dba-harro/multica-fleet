@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod pi_shared_provider;
 pub mod profile;
 pub mod shared_agent_profile;
+pub mod shared_env_set;
 pub mod shared_skillset;
 pub mod shared_user_group;
 
@@ -21,7 +22,8 @@ pub use machine::{Machine, MachinePhase, MachineSpec, MachineStatus};
 pub use mcp::{McpServer, McpServerSpec};
 pub use pi_shared_provider::{PiSecretKeyRef, PiSharedProvider, PiSharedProviderSpec};
 pub use profile::{MachineProfile, MachineProfileSpec};
-pub use shared_agent_profile::{SecretVarRef, SharedAgentProfile, SharedAgentProfileSpec};
+pub use shared_agent_profile::{SharedAgentProfile, SharedAgentProfileSpec};
+pub use shared_env_set::{SecretVarRef, SharedEnvSet, SharedEnvSetSpec};
 pub use shared_skillset::{SharedSkillset, SharedSkillsetSpec};
 pub use shared_user_group::{SharedUserGroup, SharedUserGroupSpec};
 
@@ -49,6 +51,7 @@ pub fn crds_yaml() -> String {
         PiSharedProvider::crd(),
         SharedSkillset::crd(),
         SharedAgentProfile::crd(),
+        SharedEnvSet::crd(),
         SharedUserGroup::crd(),
     ]
     .iter()
@@ -87,6 +90,9 @@ mod tests {
         let fap = SharedAgentProfile::crd();
         assert_eq!(fap.spec.names.plural, "sharedagentprofiles");
         assert_eq!(fap.spec.scope, "Namespaced");
+        let fes = SharedEnvSet::crd();
+        assert_eq!(fes.spec.names.plural, "sharedenvsets");
+        assert_eq!(fes.spec.scope, "Namespaced");
         assert_eq!(
             (shared.spec.group.as_str(), shared.spec.scope.as_str()),
             (GROUP, "Namespaced")
@@ -106,9 +112,9 @@ mod tests {
     }
 
     #[test]
-    fn crds_yaml_has_eight_documents() {
+    fn crds_yaml_has_nine_documents() {
         let docs = crds_yaml();
-        assert_eq!(docs.matches("kind: CustomResourceDefinition").count(), 8);
+        assert_eq!(docs.matches("kind: CustomResourceDefinition").count(), 9);
     }
 
     // The example CustomResource manifests must parse.

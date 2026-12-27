@@ -1,7 +1,8 @@
 //! `SharedAgentProfile`: an agent profile defined by the admins in `fleet-system` and available
 //! read-only to the OIDC groups it lists (empty: everyone), like `SharedSkillset`. It holds plain
 //! variables, variables taken from Secrets in `fleet-system` (`secretVars`), admin `McpServer`
-//! names and `SharedSkillset` names. The controller writes the allowed profiles into the account's
+//! names, `SharedSkillset` names and `SharedEnvSet` names (highest priority first; HOME-128 moves
+//! the variables there). The controller writes the allowed profiles into the account's
 //! `env-profiles` Secret as `<name>.json` (users' own profiles are written as `user-<name>.json`);
 //! the portal only lists them and lets agents pick them.
 
@@ -16,9 +17,9 @@ use serde_json::{Value, json};
 /// machine; names of shared profiles cannot start with it.
 pub const USER_PREFIX: &str = "user-";
 /// Most variables (plain and secret together) in one profile, as for users' own profiles.
-pub const MAX_VARS: usize = 200;
+pub const MAX_VARS: usize = crate::shared_env_set::MAX_VARS;
 /// Largest variable value, as for users' own profiles.
-pub const MAX_VALUE_BYTES: usize = 16 * 1024;
+pub const MAX_VALUE_BYTES: usize = crate::shared_env_set::MAX_VALUE_BYTES;
 
 #[derive(CustomResource, Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
@@ -55,15 +56,12 @@ pub struct SharedAgentProfileSpec {
     /// Names of `SharedSkillset`s (resolved with the user's groups).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skillsets: Vec<String>,
+    /// Names of `SharedEnvSet`s, highest priority first (resolved with the user's groups).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_sets: Vec<String>,
 }
 
-/// Secret key in `fleet-system` holding a variable's value.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SecretVarRef {
-    pub name: String,
-    pub key: String,
-}
+pub use crate::shared_env_set::SecretVarRef;
 
 /// Agent profile name (users' and shared): a short DNS label.
 pub fn valid_name(n: &str) -> bool {
@@ -99,31 +97,8 @@ pub fn validate(name: &str, s: &SharedAgentProfileSpec) -> Result<(), String> {
             "name: the prefix `{USER_PREFIX}` is reserved for users' own agent profiles"
         ));
     }
-    if s.vars.len() + s.secret_vars.len() > MAX_VARS {
-        return Err(format!("at most {MAX_VARS} variables per profile"));
-    }
-    let keys = s.vars.keys().chain(s.secret_vars.keys());
-    for k in keys {
-        if !valid_var(k) {
-            return Err(format!("variable {k:?}: not a variable name"));
-        }
-        if crate::profile::reserved_env(k) {
-            return Err(format!("variable {k}: set by the machine itself"));
-        }
-    }
-    for (k, v) in &s.vars {
-        if v.len() > MAX_VALUE_BYTES || v.contains('\0') {
-            return Err(format!("variable {k}: value too long"));
-        }
-        if s.secret_vars.contains_key(k) {
-            return Err(format!("variable {k}: set in both vars and secretVars"));
-        }
-    }
-    for (k, r) in &s.secret_vars {
-        if r.name.trim().is_empty() || r.key.trim().is_empty() {
-            return Err(format!("secretVars.{k}: name and key are required"));
-        }
-    }
+    crate::shared_env_set::validate_vars(&s.vars, &s.secret_vars)?;
+    crate::shared_env_set::validate_picks(&s.env_sets, true)?;
     for m in &s.mcp_servers {
         if m.starts_with(USER_PREFIX) {
             return Err(format!("mcpServers: {m} is a user's own server"));
@@ -221,6 +196,11 @@ mod tests {
         let mut bad = ok.spec.clone();
         bad.skillsets.push("user-x".into());
         assert!(validate("team", &bad).is_err());
+        let mut bad = ok.spec.clone();
+        bad.env_sets = vec!["github".into(), "user-ops".into()];
+        assert!(validate("team", &bad).is_err());
+        bad.env_sets.pop();
+        assert_eq!(validate("team", &bad), Ok(()));
         assert_eq!(user_name("ops"), "user-ops");
     }
 

@@ -32,7 +32,7 @@ Kubernetes resources and keep them in Git.
 **For admins** (see [docs/operations.md](docs/operations.md))
 
 - **Declarative** — `MachineProfile`, `McpServer`, `PiSharedProvider`, `SharedSkillset` (inline or
-  synced from Git), `SharedAgentProfile` and `SharedUserGroup` are CRDs; apply them with kubectl, Flux or
+  synced from Git), `SharedAgentProfile`, `SharedEnvSet` and `SharedUserGroup` are CRDs; apply them with kubectl, Flux or
   Argo CD.
 - **Isolation** — one namespace per account with quota and default-deny NetworkPolicies, per-profile
   egress presets, every machine in a Kata VM.
@@ -99,7 +99,8 @@ API group `fleet.multica-community.github.io/v1alpha1`:
 | `McpServer` | namespaced, **system namespace only** | an MCP server (stdio command or http/sse url, env/headers with `${VAR}` placeholders) visible to the listed OIDC `groups` (empty = everyone). Declarative only; users add visible servers to their agent profiles |
 | `PiSharedProvider` | namespaced, **system namespace only** | a Pi/Oh My Pi model provider (`baseUrl`, `api`, `apiKey` or `apiKeySecretRef`, `compat`, `models`) visible to the listed OIDC `groups` (empty = everyone); matching providers are merged into the generated Pi/OMP catalogs and can be picked (with a model) on the Agents page without a personal subscription |
 | `SharedSkillset` (`fss`) | namespaced, **system namespace only** | an admin-defined skill set (`description`, `groups`) whose skills are either inline (`skills: {name: markdown}`) or fetched from a Git repository (`source.git`: HTTPS URL, optional ref/path, optional auth Secret, sync interval default `1h`), visible read-only to the listed OIDC `groups` (empty = everyone); the controller resolves allowed sets into the account profiles Secret and users can pick them in agent profiles next to their own sets |
-| `SharedAgentProfile` (`fap`) | namespaced, **system namespace only** | an admin-defined agent profile (`vars`, `secretVars` read from Secrets, `mcpServers`, `skillsets`) visible read-only to the listed OIDC `groups` (empty = everyone); agents pick it like an own profile |
+| `SharedAgentProfile` (`fap`) | namespaced, **system namespace only** | an admin-defined agent profile (`vars`, `secretVars` read from Secrets, `mcpServers`, `skillsets`, `envSets`) visible read-only to the listed OIDC `groups` (empty = everyone); agents pick it like an own profile |
+| `SharedEnvSet` (`fes`) | namespaced, **system namespace only** | an admin-defined set of environment variables (`vars`, `secretVars` read from Secrets) for the listed OIDC `groups` (empty = everyone); agent profiles pick env sets by name, highest priority first (HOME-128, being rolled out) |
 | `SharedUserGroup` (`fug`) | namespaced, **system namespace only** | a named list of Multica users (emails) that users whose OIDC `groups` match may share agents with |
 
 Naming: a **machine profile** (`MachineProfile`) describes the machine (VM, image, Docker, CLIs,
@@ -391,7 +392,7 @@ manual.
 
 ```
 crates/api            CRDs (Account, Machine, MachineProfile, McpServer, PiSharedProvider,
-                      SharedSkillset, SharedAgentProfile, SharedUserGroup), FLEET_* config, backup hooks, token/URL helpers, crdgen
+                      SharedSkillset, SharedAgentProfile, SharedEnvSet, SharedUserGroup), FLEET_* config, backup hooks, token/URL helpers, crdgen
 crates/multica-client Multica API client (me, workspaces, runtimes, agents, tasks)
 crates/plan-limits    plan-limit windows of Claude and OpenCode Go (portal + fleet-agent)
 crates/controller     Account + Machine reconcilers and Git-backed SharedSkillset sync (pure desired-object builders + kube-runtime loops)
