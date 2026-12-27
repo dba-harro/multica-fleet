@@ -554,19 +554,28 @@ async fn agent_profiles() {
     );
     // variables use the key/value editor; there is no separate Claude token form
     assert!(!body.contains("claude-token") && !body.contains("/agent-profiles/import/"));
-    assert!(body.contains("data-kv"));
+    // variables come from env sets: no variable editor, an env set picker with priorities
+    assert!(!body.contains("data-kv"), "{body}");
+    assert!(
+        body.contains(r#"name="envset:team""#) && body.contains(r#"name="envset-prio:team""#),
+        "{body}"
+    );
 
-    // reserved variables and MCP servers of other groups are refused
+    // env sets, MCP servers and skill sets the user may not use are refused
     let (st, _, body) = call(
         app(&k.uri()),
-        post("/agent-profiles", &s, "name=ai&vars=MULTICA_TOKEN%3Dx"),
+        post("/agent-profiles", &s, "name=ai&envset%3Auser-nope=on"),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(body.contains("set by the machine itself") && body.contains("data-open-on-load"));
+    assert!(
+        body.contains("Env set user-nope is not available to you")
+            && body.contains("data-open-on-load"),
+        "{body}"
+    );
     let (st, _, body) = call(
         app(&k.uri()),
-        post("/agent-profiles", &s, "name=ai&vars=A%3D1&mcp%3Agitea=on"),
+        post("/agent-profiles", &s, "name=ai&mcp%3Agitea=on"),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
@@ -574,11 +583,7 @@ async fn agent_profiles() {
     assert!(common::applied(&k).await.is_empty());
     let (st, _, body) = call(
         app(&k.uri()),
-        post(
-            "/agent-profiles",
-            &s,
-            "name=ai&vars=A%3D1&skillset%3Adevops=on",
-        ),
+        post("/agent-profiles", &s, "name=ai&skillset%3Adevops=on"),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
@@ -593,7 +598,7 @@ async fn agent_profiles() {
         post(
             "/agent-profiles",
             &s,
-            "name=ai&description=AI&vars=OPENAI_API_KEY%3Dsk-1&mcp%3Adocs=on&skillset%3Ateam=on",
+            "name=ai&description=AI&envset%3Ateam=on&envset-prio%3Ateam=1&mcp%3Adocs=on&skillset%3Ateam=on",
         ),
     )
     .await;
@@ -605,7 +610,8 @@ async fn agent_profiles() {
     let (p, secret) = &applied[0];
     assert!(p.ends_with("/secrets/envp-alice-1"), "{p}");
     let ai = decode(&secret["data"]["ai.json"]);
-    assert_eq!(ai["vars"]["OPENAI_API_KEY"], json!("sk-1"));
+    assert_eq!(ai["envSets"], json!(["team"]));
+    assert!(ai.get("vars").is_none());
     assert_eq!(ai["mcpServers"], json!(["docs"]));
     assert_eq!(ai["skillsets"], json!(["team"]));
     assert!(ai.get("mcp").is_none());
@@ -628,7 +634,7 @@ async fn agent_profiles() {
         post(
             "/agent-profiles",
             &dev,
-            "name=git&vars=GITEA_TOKEN%3Dg&mcp%3Agitea=on&skillset%3Adevops=on",
+            "name=git&mcp%3Agitea=on&skillset%3Adevops=on",
         ),
     )
     .await;

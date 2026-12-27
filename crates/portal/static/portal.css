@@ -382,6 +382,7 @@ button:disabled, button:disabled:hover { opacity: .45; cursor: not-allowed; back
 .choice:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
 .choice input { width: auto; margin-top: .2rem; accent-color: var(--accent); }
 .choice-body { min-width: 0; }
+.choice-body .input-narrow { width: 6.5rem; margin-left: .5rem; display: inline-block; }
 fieldset .choice-list { margin-top: .35rem; }
 fieldset legend small { font-weight: 400; }
 

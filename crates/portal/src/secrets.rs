@@ -87,7 +87,7 @@ pub fn parse_vars(text: &str) -> Result<BTreeMap<String, String>, String> {
         }
     }
     if out.len() > 200 {
-        return Err("At most 200 variables per profile.".into());
+        return Err("At most 200 variables per env set.".into());
     }
     Ok(out)
 }
@@ -232,13 +232,42 @@ pub fn skillsets_of(p: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A stored own agent profile: its variables come only from the env sets it picks (highest
+/// priority first, HOME-128).
 pub fn profile_value(
     description: &str,
-    vars: &BTreeMap<String, String>,
+    env_sets: &[String],
     mcp: &[String],
     skillsets: &[String],
 ) -> Value {
-    json!({"description": description.trim(), "vars": vars, PROFILE_REFS: mcp, "skillsets": skillsets})
+    json!({"description": description.trim(), "envSets": env_sets, PROFILE_REFS: mcp, "skillsets": skillsets})
+}
+
+/// The env sets a profile form picks (`envset:<name>` checkboxes), ordered by their
+/// `envset-prio:<name>` number (1 = highest; missing: last), then by their place in `available`.
+pub fn picked_env_sets(
+    extra: &BTreeMap<String, String>,
+    available: &[String],
+) -> Result<Vec<String>, String> {
+    let mut picked: Vec<(u32, usize, String)> = vec![];
+    for name in extra.keys().filter_map(|k| k.strip_prefix("envset:")) {
+        let Some(pos) = available.iter().position(|a| a == name) else {
+            return Err(format!("Env set {name} is not available to you."));
+        };
+        let prio = extra
+            .get(&format!("envset-prio:{name}"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(u32::MAX);
+        picked.push((prio, pos, name.to_string()));
+    }
+    if picked.len() > api::shared_env_set::MAX_PER_PROFILE {
+        return Err(format!(
+            "At most {} env sets per profile.",
+            api::shared_env_set::MAX_PER_PROFILE
+        ));
+    }
+    picked.sort();
+    Ok(picked.into_iter().map(|(_, _, n)| n).collect())
 }
 
 // ------------------------------------------------------------------ MCP servers
@@ -422,13 +451,16 @@ pub(crate) async fn save_profiles(
 pub struct ProfileView {
     pub name: String,
     pub description: String,
+    /// Variables it gets from its env sets.
     pub var_names: Vec<String>,
-    /// Textarea content: `KEY=value` lines.
-    pub vars_text: String,
+    /// Env sets it picks, highest priority first.
+    pub env_sets: Vec<String>,
+    /// Env sets it picks that the user can no longer use (skipped).
+    pub env_sets_gone: Vec<String>,
     pub mcp: Vec<String>,
     /// MCP servers this profile names that the user can no longer use.
     pub mcp_gone: Vec<String>,
-    /// Variables the profile's MCP servers need that it does not set itself.
+    /// Variables the profile's MCP servers need that its env sets do not set.
     pub mcp_needs: Vec<String>,
     /// Skill sets picked by this profile.
     pub skillsets: Vec<String>,
@@ -442,6 +474,30 @@ impl ProfileView {
     }
     pub fn has_skillset(&self, name: &str) -> bool {
         self.skillsets.iter().any(|s| s == name)
+    }
+    /// The picker's options: the picked env sets in their order, then the other `available` ones.
+    pub fn env_set_options(&self, available: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .env_sets
+            .iter()
+            .filter(|n| available.contains(n))
+            .cloned()
+            .collect();
+        let rest: Vec<String> = available
+            .iter()
+            .filter(|n| !self.env_sets.contains(n))
+            .cloned()
+            .collect();
+        out.extend(rest);
+        out
+    }
+    /// Priority shown next to a picked env set (1 = highest), empty for the others.
+    pub fn env_set_rank(&self, name: &str) -> String {
+        self.env_sets
+            .iter()
+            .position(|n| n == name)
+            .map(|i| (i + 1).to_string())
+            .unwrap_or_default()
     }
 }
 
@@ -459,9 +515,20 @@ fn personal_skillsets(st: &AppState, acc: &str) -> Vec<String> {
     }
 }
 
-fn view(name: &str, p: &Value, visible: &[McpView], available_skillsets: &[String]) -> ProfileView {
-    let vars = vars_of(p);
+/// What a profile may pick and get: MCP servers, skill sets, env sets (names as picked) and the
+/// variables each own profile gets from its env sets.
+struct Pickable<'a> {
+    mcp: &'a [McpView],
+    skillsets: &'a [String],
+    env_sets: &'a [String],
+}
+
+/// `vars`: the variables the profile gets from its env sets.
+fn view(name: &str, p: &Value, vars: &BTreeMap<String, String>, can: &Pickable) -> ProfileView {
+    let visible = can.mcp;
+    let available_skillsets = can.skillsets;
     let mcp = mcp_of(p);
+    let env_sets = api::shared_env_set::picks_of(p);
     let mut skillsets: Vec<String> = Vec::new();
     for stored in skillsets_of(p) {
         if !skillsets.contains(&stored) {
@@ -484,8 +551,13 @@ fn view(name: &str, p: &Value, visible: &[McpView], available_skillsets: &[Strin
     ProfileView {
         name: name.into(),
         description: p["description"].as_str().unwrap_or_default().into(),
-        vars_text: vars_text(&vars),
         var_names: vars.keys().cloned().collect(),
+        env_sets_gone: env_sets
+            .iter()
+            .filter(|n| !can.env_sets.contains(n))
+            .cloned()
+            .collect(),
+        env_sets,
         mcp_gone: mcp
             .iter()
             .filter(|m| !visible.iter().any(|v| &v.name == *m))
@@ -510,6 +582,8 @@ struct ProfilesPage {
     shared: Vec<crate::shared_agent_profiles::SharedProfileView>,
     /// The account's skill sets (names) the profiles may pick.
     skillsets: Vec<String>,
+    /// Env sets the profiles may pick (own as `user-<name>`, then shared).
+    env_sets: Vec<String>,
     /// The form to show again after an error (its dialog opens on load).
     form: ProfileView,
     /// `true`: the failed form edited an existing profile.
@@ -548,16 +622,27 @@ async fn render(
     ));
     skillsets.sort();
     skillsets.dedup();
+    let shared_defs = crate::shared_agent_profiles::all(st).await?;
+    let env_sets = crate::env_sets::pickable(&stored, &shared_defs.env_sets, &user.groups);
+    let agent_view = crate::shared_agent_profiles::for_agents(&stored, &shared_defs, &user.groups);
+    let can = Pickable {
+        mcp: &mcp,
+        skillsets: &skillsets,
+        env_sets: &env_sets,
+    };
     let profiles = stored
         .iter()
         .filter(|(n, _)| is_profile(n))
-        .map(|(n, p)| view(n, p, &mcp, &skillsets))
+        .map(|(n, p)| {
+            let vars = agent_view
+                .get(&api::shared_agent_profile::user_name(n))
+                .map(vars_of)
+                .unwrap_or_default();
+            view(n, p, &vars, &can)
+        })
         .collect();
-    let shared = crate::shared_agent_profiles::system_views(
-        &crate::shared_agent_profiles::all(st).await?.profiles,
-        &user.groups,
-        user.admin,
-    );
+    let shared =
+        crate::shared_agent_profiles::system_views(&shared_defs.profiles, &user.groups, user.admin);
     let machine_usage = Some(crate::machines::usage_for(st, a).await?);
     Ok((
         status,
@@ -569,6 +654,7 @@ async fn render(
             mcp,
             shared,
             skillsets,
+            env_sets,
             form: shown.form,
             editing: shown.editing,
             error: shown.error,
@@ -604,9 +690,7 @@ struct ProfileForm {
     editing: String,
     #[serde(default)]
     description: String,
-    #[serde(default)]
-    vars: String,
-    /// Checkboxes `mcp:<server>`.
+    /// Checkboxes `mcp:<server>`, `skillset:<name>`, `envset:<name>` with `envset-prio:<name>`.
     #[serde(flatten)]
     extra: BTreeMap<String, String>,
 }
@@ -642,6 +726,9 @@ async fn profile_save(
     ));
     available_skillsets.sort();
     available_skillsets.dedup();
+    let env_set_defs = crate::shared_agent_profiles::all(&st).await?.env_sets;
+    let available_env_sets = crate::env_sets::pickable(&profiles, &env_set_defs, &user.groups);
+    let chosen_env_sets = picked_env_sets(&f.extra, &available_env_sets);
     let chosen_skillsets: Vec<String> = available_skillsets
         .iter()
         .filter(|n| f.extra.contains_key(&format!("skillset:{n}")))
@@ -670,15 +757,15 @@ async fn profile_save(
             "A profile named {name} exists already; edit it instead."
         ))
     } else {
-        parse_vars(&f.vars)
+        chosen_env_sets.clone()
     };
-    let vars = match result {
+    let env_sets = match result {
         Ok(v) => v,
         Err(e) => {
             let form = ProfileView {
                 name: f.name.clone(),
                 description: f.description.clone(),
-                vars_text: f.vars.clone(),
+                env_sets: chosen_env_sets.unwrap_or_default(),
                 mcp: chosen,
                 skillsets: chosen_skillsets,
                 ..Default::default()
@@ -694,18 +781,17 @@ async fn profile_save(
     };
     profiles.insert(
         name.clone(),
-        profile_value(&f.description, &vars, &chosen, &chosen_skillsets),
+        profile_value(&f.description, &env_sets, &chosen, &chosen_skillsets),
     );
     save_profiles(&st, &acc, &profiles).await?;
-    let keys: Vec<_> = vars.keys().cloned().collect();
     st.0.audit
         .record(crate::audit::Audit::event(
             &user,
             "agent-profile.save",
             &format!("{acc}/{name}"),
             format!(
-                "vars {} mcp {} skills {}",
-                keys.join(","),
+                "env sets {} mcp {} skills {}",
+                env_sets.join(","),
                 chosen.join(","),
                 chosen_skillsets.join(",")
             ),
@@ -781,7 +867,7 @@ mod tests {
         let vars = BTreeMap::from([("GH_TOKEN".to_string(), "t".to_string())]);
         let p = profile_value(
             " Gitea ",
-            &vars,
+            &["user-gh".into(), "gone-set".into()],
             &["gitea".into(), "gone".into()],
             &["user-ops".into()],
         );
@@ -796,7 +882,7 @@ mod tests {
             "env-profiles"
         );
         let back = profiles_of(Some(&s));
-        assert_eq!(vars_of(&back["gitea"])["GH_TOKEN"], "t");
+        assert_eq!(back["gitea"]["envSets"], json!(["user-gh", "gone-set"]));
         // the agents map is its own key, read back under AGENTS_ENTRY, never a profile
         let mut with_map = all.clone();
         with_map.insert(
@@ -813,11 +899,57 @@ mod tests {
                 .unwrap(),
         );
         let visible = visible_mcp(&[server], &[]);
-        let v = view("gitea", &back["gitea"], &visible, &["user-ops".into()]);
-        assert_eq!(v.vars_text, "GH_TOKEN=t"); // values are shown
+        let can = Pickable {
+            mcp: &visible,
+            skillsets: &["user-ops".into()],
+            env_sets: &["user-gh".into(), "team".into()],
+        };
+        let v = view("gitea", &back["gitea"], &vars, &can);
+        assert_eq!(v.var_names, ["GH_TOKEN"]);
+        assert_eq!(v.env_sets_gone, ["gone-set"]);
+        assert_eq!(v.env_set_options(can.env_sets), ["user-gh", "team"]);
+        assert_eq!(
+            (
+                v.env_set_rank("user-gh").as_str(),
+                v.env_set_rank("team").as_str()
+            ),
+            ("1", "")
+        );
         assert_eq!(v.mcp_gone, ["gone"]);
         assert_eq!(v.mcp_needs, ["GITEA_TOKEN"]);
         assert_eq!(v.skillsets, ["user-ops"]);
+    }
+
+    #[test]
+    fn env_set_picks_are_ordered_by_priority() {
+        let available: Vec<String> = ["user-a", "b", "c"].map(String::from).to_vec();
+        let form = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let f = form(&[
+            ("envset:user-a", "on"),
+            ("envset-prio:user-a", "2"),
+            ("envset:c", "on"),
+            ("envset-prio:c", " 1"),
+            ("envset:b", "on"),
+            ("envset-prio:b", ""),
+            ("envset-prio:x", "1"),
+        ]);
+        assert_eq!(
+            picked_env_sets(&f, &available).unwrap(),
+            ["c", "user-a", "b"]
+        );
+        let f = form(&[("envset:c", "on"), ("envset:b", "on")]);
+        assert_eq!(picked_env_sets(&f, &available).unwrap(), ["b", "c"]);
+        let f = form(&[("envset:gone", "on")]);
+        assert!(
+            picked_env_sets(&f, &available)
+                .unwrap_err()
+                .contains("gone")
+        );
     }
 
     #[test]
