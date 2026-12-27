@@ -5,10 +5,10 @@
 //! - An agent uses at most one subscription of its CLI (`crate::subscriptions`) and none, one or
 //!   several agent profiles. The portal keeps that in the agents map of the profiles Secret
 //!   (`api::AGENTS_MAP_KEY`, keyed by the Multica agent id); the machine looks up the task's
-//!   `MULTICA_AGENT_ID` (set by the daemon) there and applies `sub_<subscription_id>, a, b` in order.
-//!   Nothing is written into the agent's custom env. Two of them must not set one variable to
-//!   different values: the browser shows such a collision at once (keyed fingerprints of the
-//!   values) and the server refuses to save it.
+//!   `MULTICA_AGENT_ID` (set by the daemon) there and applies `sub_<subscription_id>`, the shared
+//!   provider, then `a, b`, highest priority first (HOME-128). Nothing is written into the agent's
+//!   custom env. When two of them set one variable to different values the first one wins: the
+//!   browser shows that at once as a notice (keyed fingerprints of the values), nothing is refused.
 //! - The CLI (runtime) is picked when the agent is created and never changes; subscription,
 //!   model, profiles and name can be edited. The description is generated: it points anyone
 //!   editing the agent in Multica back to its page in this portal.
@@ -309,22 +309,23 @@ pub fn entry_label(name: &str) -> String {
     }
 }
 
-/// The order the machine applies an agent's entries in: a shared provider first, then its
-/// subscription, then its profiles.
+/// An agent's entries highest priority first, as the machine applies them (HOME-128): its
+/// subscription, its shared provider, then its profiles; for a variable the first one wins.
 pub fn chain(subscription: &str, shared: &str, profiles: &[String]) -> Vec<String> {
     let mut out = vec![];
-    if !shared.is_empty() {
-        out.push(api::pi_shared_provider::profile_name(shared));
-    }
     if !subscription.is_empty() {
         out.push(crate::subscriptions::entry_name(subscription));
+    }
+    if !shared.is_empty() {
+        out.push(api::pi_shared_provider::profile_name(shared));
     }
     out.extend(profiles.iter().cloned());
     out
 }
 
-/// Variables two or more of the picked entries set to different values: `VAR (a ≠ b)`.
-pub fn collisions(picked: &[String], profiles: &BTreeMap<String, Value>) -> Vec<String> {
+/// Variables a later entry of `picked` (highest priority first) sets to another value than an
+/// earlier one: `VAR: a wins over b`. Shown as a notice; nothing is refused (HOME-128).
+pub fn overrides(picked: &[String], profiles: &BTreeMap<String, Value>) -> Vec<String> {
     let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut out = vec![];
     for name in picked {
@@ -334,7 +335,7 @@ pub fn collisions(picked: &[String], profiles: &BTreeMap<String, Value>) -> Vec<
         for (k, v) in crate::secrets::vars_of(p) {
             match seen.get(&k) {
                 Some((value, first)) if *value != v => out.push(format!(
-                    "{k} ({} ≠ {})",
+                    "{k}: {} wins over {}",
                     entry_label(first),
                     entry_label(name)
                 )),
@@ -839,9 +840,11 @@ pub struct AgentSkillSetView {
     pub missing: bool,
 }
 
-/// Effective task environment of an agent in application order: shared provider, subscription,
-/// then its agent profiles (later entries win, matching `agent-env-profile` on the machine).
-/// Values of subscriptions and shared-provider keys stay hidden on the page.
+/// Effective task environment of an agent, highest priority first: subscription, shared
+/// provider, then its agent profiles in their order (the first source that sets a variable wins,
+/// matching `agent-env-profile` on the machine, HOME-128). A profile's sources read
+/// `profile <name> › <env set>`; a source whose value loses to an earlier one is listed with
+/// `(overridden)`. Values of subscriptions and shared-provider keys stay hidden on the page.
 pub fn effective_env(
     stored: &BTreeMap<String, Value>,
     subscription: &str,
@@ -850,52 +853,49 @@ pub fn effective_env(
     shared_key: Option<(&str, &str)>,
 ) -> Vec<EnvVarView> {
     let mut out: BTreeMap<String, EnvVarView> = BTreeMap::new();
-    let mut apply = |source: String, vars: BTreeMap<String, String>, hidden: bool| {
-        for (name, value) in vars {
-            match out.get_mut(&name) {
-                Some(v) => {
-                    v.value = value;
-                    // the flag describes the value that wins (the last source applied): a secret
-                    // variable that overrides an earlier plain one must stay masked, and a plain
-                    // one that overrides a secret may be shown
-                    v.hidden = hidden;
-                    if !v.sources.contains(&source) {
-                        v.sources.push(source.clone());
-                    }
-                }
-                None => {
-                    out.insert(
-                        name.clone(),
-                        EnvVarView {
-                            name,
-                            value,
-                            hidden,
-                            sources: vec![source.clone()],
-                        },
-                    );
+    let mut apply =
+        |name: String, value: String, source: String, hidden: bool| match out.get_mut(&name) {
+            Some(v) => {
+                let source = if v.value == value {
+                    source
+                } else {
+                    format!("{source} (overridden)")
+                };
+                if !v.sources.contains(&source) {
+                    v.sources.push(source);
                 }
             }
-        }
-    };
-    if let Some((var, value)) = shared_key {
-        apply(
-            format!("shared provider {shared}"),
-            BTreeMap::from([(var.to_string(), value.to_string())]),
-            true,
-        );
-    }
+            None => {
+                out.insert(
+                    name.clone(),
+                    EnvVarView {
+                        name,
+                        value,
+                        hidden,
+                        sources: vec![source],
+                    },
+                );
+            }
+        };
     if !subscription.is_empty() {
         let entry = crate::subscriptions::entry_name(subscription);
         if let Some(p) = stored.get(&entry) {
-            apply(
-                format!(
-                    "subscription {}",
-                    crate::subscriptions::short_name(subscription)
-                ),
-                crate::secrets::vars_of(p),
-                true,
+            let source = format!(
+                "subscription {}",
+                crate::subscriptions::short_name(subscription)
             );
+            for (k, v) in crate::secrets::vars_of(p) {
+                apply(k, v, source.clone(), true);
+            }
         }
+    }
+    if let Some((var, value)) = shared_key {
+        apply(
+            var.to_string(),
+            value.to_string(),
+            format!("shared provider {shared}"),
+            true,
+        );
     }
     for name in profiles {
         if !crate::secrets::is_profile(name) {
@@ -903,11 +903,14 @@ pub fn effective_env(
         }
         if let Some(p) = stored.get(name) {
             let hidden = crate::shared_agent_profiles::secret_vars_of(p);
-            let (secret, plain): (BTreeMap<_, _>, BTreeMap<_, _>) = crate::secrets::vars_of(p)
-                .into_iter()
-                .partition(|(k, _)| hidden.contains(k));
-            apply(format!("profile {name}"), plain, false);
-            apply(format!("profile {name}"), secret, true);
+            for (k, v) in crate::secrets::vars_of(p) {
+                let source = match p["varSources"][&k].as_str() {
+                    Some(set) => format!("profile {name} › {set}"),
+                    None => format!("profile {name}"),
+                };
+                let secret = hidden.contains(&k);
+                apply(k, v, source, secret);
+            }
         }
     }
     out.into_values().collect()
@@ -1704,16 +1707,7 @@ pub fn checked_chain(
             ));
         }
     }
-    let chain = chain(subscription, shared, input.picked);
-    let clash = collisions(&chain, stored);
-    if clash.is_empty() {
-        Ok(chain)
-    } else {
-        Err(format!(
-            "Not saved: these set the same variable to different values: {}.",
-            clash.join(", ")
-        ))
-    }
+    Ok(chain(subscription, shared, input.picked))
 }
 
 fn shared_resource<'a>(all: &'a [PiSharedProvider], name: &str) -> Option<&'a PiSharedProvider> {
@@ -2682,18 +2676,20 @@ mod tests {
             env["SHARED"].2,
             vec!["subscription max".to_string(), "profile p1".to_string()]
         );
-        assert!(!env["SHARED"].0);
+        // the subscription comes first and wins: its value stays masked
+        assert!(env["SHARED"].0);
         assert_eq!(
             env["FLEET_PI_GATEWAY_KEY"],
             (true, "", vec!["shared provider ".to_string()])
         );
 
-        // a shared profile's secret variable that overrides an earlier plain one stays masked
-        // (and a plain one that overrides a secret may be shown)
+        // the first profile wins: a shared env set's secret variable stays masked, a plain one is
+        // shown; the lower one is listed as overridden with its env set
         let masked = BTreeMap::from([
             (
                 "user-mine".to_string(),
-                json!({"vars": {"GITEA_TOKEN": "(Secret s/k)", "PLAIN": "(Secret s/k)"}}),
+                json!({"vars": {"GITEA_TOKEN": "(Secret s/k)", "PLAIN": "mine"},
+                       "varSources": {"PLAIN": "user-ops"}}),
             ),
             (
                 "team".to_string(),
@@ -2705,7 +2701,7 @@ mod tests {
             &masked,
             "",
             "",
-            &["user-mine".to_string(), "team".to_string()],
+            &["team".to_string(), "user-mine".to_string()],
             None,
         );
         let masked_env = masked_views
@@ -2714,6 +2710,11 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         assert_eq!(masked_env["GITEA_TOKEN"], (true, "(Secret s/k)"));
         assert_eq!(masked_env["PLAIN"], (false, "shown"));
+        let plain = masked_views.iter().find(|v| v.name == "PLAIN").unwrap();
+        assert_eq!(
+            plain.sources,
+            ["profile team", "profile user-mine › user-ops (overridden)"]
+        );
 
         let views = vec![crate::secrets::McpView {
             name: "gitea".into(),
@@ -2832,14 +2833,14 @@ mod tests {
                 .unwrap_err()
                 .contains("belongs to machine web")
         );
-        let clash = checked_chain(
-            &stored,
-            plain("claude_max", "", &["gh".into()], "claude", "web", ""),
-        )
-        .unwrap_err();
-        assert!(
-            clash.contains("CLAUDE_CODE_OAUTH_TOKEN (subscription max ≠ gh)"),
-            "{clash}"
+        // a profile setting the subscription's variable is no reason to refuse: the subscription wins
+        assert_eq!(
+            checked_chain(
+                &stored,
+                plain("claude_max", "", &["gh".into()], "claude", "web", ""),
+            )
+            .unwrap(),
+            ["sub_claude_max", "gh"]
         );
         // the agents map: one entry per agent, an explicit empty one when it uses nothing
         let mut st = stored.clone();
@@ -3127,17 +3128,21 @@ models:
     }
 
     #[test]
-    fn collision_check() {
+    fn override_notice() {
         let p = |vars: Value| json!({"vars": vars});
         let stored = BTreeMap::from([
             ("a".to_string(), p(json!({"X": "1", "Y": "same"}))),
             ("b".to_string(), p(json!({"X": "2", "Y": "same"}))),
             ("c".to_string(), p(json!({"Z": "3"}))),
         ]);
-        assert!(collisions(&["a".into(), "c".into()], &stored).is_empty());
+        assert!(overrides(&["a".into(), "c".into()], &stored).is_empty());
         assert_eq!(
-            collisions(&["a".into(), "b".into()], &stored),
-            ["X (a ≠ b)"]
+            overrides(&["a".into(), "b".into()], &stored),
+            ["X: a wins over b"]
+        );
+        assert_eq!(
+            chain("claude_max", "gw", &["a".into()]),
+            ["sub_claude_max", "shared_gw", "a"]
         );
         // the browser gets fingerprints that match for equal values only, never the values
         let opts = profile_options(&stored, b"session");

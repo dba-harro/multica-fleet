@@ -181,9 +181,10 @@ override it.
 
 The machine image's `agent-sandbox` drops every variable whose name looks secret (`*TOKEN*`,
 `*SECRET*`, `*_KEY`, …) unless the variable is listed in `AGENT_SANDBOX_PASS_ENV`. The per-task
-shim `agent-env-profile` (a wrapper around `fleet-agent env-profile`) applies the agent's shared
-provider, subscription and profiles (looked up by the task's `MULTICA_AGENT_ID` in the agents map
-`agents.map`) and adds their variable names to `AGENT_SANDBOX_PASS_ENV` for that task only, so
+shim `agent-env-profile` (a wrapper around `fleet-agent env-profile`) applies the agent's
+subscription, shared provider and profiles, highest priority first (looked up by the task's
+`MULTICA_AGENT_ID` in the agents map `agents.map`; HOME-128): for a variable or MCP server set by
+several of them the first one wins and the task log says which value was not applied. It adds their variable names to `AGENT_SANDBOX_PASS_ENV` for that task only, so
 tokens reach the CLI without a machine restart (cluster test R2 was the token-set variant of this). A selected shared
 provider contributes its generated `shared_<name>` profile (its Secret-referenced key as
 `FLEET_PI_<NAME>_KEY`); for model discovery probes (no task, no agent) every CLI's shim still runs
@@ -269,7 +270,7 @@ sequenceDiagram
   per URL live, so two concurrent checkouts of the same repo run one after the other (each with its
   own token); a wait longer than `FLEET_GIT_GRANT_LOCK_TIMEOUT` (default 120 s) fails with "another
   checkout of <url> is running". Different repos run in parallel. One agent with two profiles that
-  both set `GITEA_TOKEN` already gets one value today (the later profile wins, `env-profile` warns).
+  both set `GITEA_TOKEN` already gets one value today (the earlier profile wins, `env-profile` warns).
 
 Limits, accepted:
 

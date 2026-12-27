@@ -459,6 +459,9 @@ pub fn agent_auto_compact_threshold(
     }))
 }
 
+/// The env profiles an agent's tasks apply, highest priority first (HOME-128): its subscription
+/// (`sub_<name>`), its shared provider (`shared_<name>`), then its profiles in their order. For a
+/// variable or MCP server set by several of them the first one wins.
 pub fn agent_chain(agent_id: &str, directory: &str) -> Result<Vec<String>, String> {
     if agent_id.is_empty() || !AGENT_ID.is_match(agent_id) {
         return Ok(Vec::new());
@@ -477,6 +480,11 @@ pub fn agent_chain(agent_id: &str, directory: &str) -> Result<Vec<String>, Strin
         return Ok(Vec::new());
     };
     let mut out: Vec<String> = Vec::new();
+    if let Some(sub) = entry.get("subscription").and_then(Value::as_str)
+        && !sub.trim().is_empty()
+    {
+        out.push(format!("sub_{}", sub.trim()));
+    }
     if let Some(shared) = entry
         .get("shared")
         .and_then(Value::as_str)
@@ -487,11 +495,6 @@ pub fn agent_chain(agent_id: &str, directory: &str) -> Result<Vec<String>, Strin
         if PROFILE_NAME.is_match(&name) {
             out.push(name);
         }
-    }
-    if let Some(sub) = entry.get("subscription").and_then(Value::as_str)
-        && !sub.trim().is_empty()
-    {
-        out.push(format!("sub_{}", sub.trim()));
     }
     if let Some(profiles) = entry.get("profiles").and_then(Value::as_array) {
         for p in profiles {

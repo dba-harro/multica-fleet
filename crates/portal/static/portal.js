@@ -735,9 +735,10 @@
     startProgress();
   });
 
-  // --- agent profiles: two picked profiles must not set one variable to different values -----
+  // --- agent profiles: which source wins a variable set to different values --------------------
   // Each profile checkbox carries data-vars='{"VAR": "<fingerprint>"}' (an HMAC of the value,
-  // never the value itself). A collision is shown at once and blocks the submit button.
+  // never the value itself). The subscription comes first, then the profiles in their order; the
+  // first one wins (HOME-128). Overrides are shown at once as a notice; nothing is blocked.
   function checkCollisions(form) {
     var seen = {};
     var clashes = [];
@@ -755,21 +756,19 @@
       Object.keys(vars).forEach(function (name) {
         var prev = seen[name];
         if (prev && prev.fp !== vars[name]) {
-          clashes.push(name + ' (' + prev.profile + ' ≠ ' + profile + ')');
+          clashes.push(name + ': ' + prev.profile + ' wins over ' + profile);
         } else if (!prev) {
           seen[name] = { fp: vars[name], profile: profile };
         }
       });
     });
     var out = form.querySelector('[data-collisions]');
-    var submit = form.querySelector('button[type=submit]');
     if (out) {
       out.hidden = clashes.length === 0;
       out.textContent = clashes.length
-        ? 'These set the same variable to different values: ' + clashes.join(', ') + '. Pick only one of them.'
+        ? 'Set more than once, the first source wins: ' + clashes.join(', ') + '.'
         : '';
     }
-    if (submit) submit.disabled = clashes.length > 0;
   }
 
   document.addEventListener('change', function (e) {

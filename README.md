@@ -22,8 +22,9 @@ Kubernetes resources and keep them in Git.
   cleanup, file upload and a browser terminal.
 - **Agents** — create Multica agents on your machines: CLI, model picker, subscription, agent profiles,
   handoff and auto-compact thresholds, sharing with a user group; follow a run live.
-- **Agent profiles** — named sets of variables (tokens, API keys), MCP servers and skill sets, merged
-  per task; collisions between profiles are refused before saving.
+- **Env sets and agent profiles** — env sets are named sets of variables (tokens, API keys); agent
+  profiles pick env sets (by priority), MCP servers and skill sets, merged per task: subscription,
+  shared provider, then profiles, the first one wins.
 - **Subscriptions and usage** — CLI logins (Claude Code token, API keys, login files, or a login terminal)
   and the plan-limit windows of each subscription.
 - **Session handoff** — an agent CLI session can continue on another CLI or another machine of the same
@@ -107,8 +108,9 @@ Naming: a **machine profile** (`MachineProfile`) describes the machine (VM, imag
 resources). An **agent profile** (portal page "Agent profiles"; "env profile" inside the image) is a user's named set of variables — tokens and API keys included — plus MCP servers
 picked from the `McpServer`s they may see, and skill sets from their own Skills page (offered as
 `user-<name>`) and the `SharedSkillset`s their groups may use. An agent uses none, one or several agent profiles; their
-variables and MCP servers are merged per task, and two profiles setting one variable to different
-values are refused (the portal shows the collision and does not save). A **subscription** (page "Subscriptions") is the login of one agent CLI —
+variables (from the env sets they pick) and MCP servers are merged per task, highest priority first:
+the subscription, the shared provider, then the profiles in their order; for a variable set twice
+the first one wins (the portal shows the override, nothing is refused). A **subscription** (page "Subscriptions") is the login of one agent CLI —
 e.g. a Claude Code token (`CLAUDE_CODE_OAUTH_TOKEN`); an agent uses at most one, of its own CLI.
 
 Machine phases: `Pending`, `Starting`, `Online`, `UpdatePending`, `Draining`, `Restarting`, `Paused`,

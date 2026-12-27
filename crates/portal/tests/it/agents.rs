@@ -416,7 +416,7 @@ async fn agents_on_own_machines() {
         StatusCode::NOT_FOUND
     );
 
-    // two profiles setting X differently: refused before calling Multica
+    // two profiles setting X differently: not refused, the first one wins (HOME-128)
     let (_, loc, _) = call(
         app(&k.uri(), &m.uri()),
         post(
@@ -426,7 +426,7 @@ async fn agents_on_own_machines() {
         ),
     )
     .await;
-    assert!(loc.unwrap().contains("same%20variable"));
+    assert!(!loc.unwrap_or_default().contains("same%20variable"));
     let (st, loc, _) = call(
         app(&k.uri(), &m.uri()),
         post(
@@ -501,6 +501,9 @@ async fn agents_on_own_machines() {
             "POST /api/runtimes/rt-1/models",
             "POST /api/runtimes/rt-1/models",
             "POST /api/runtimes/rt-1/models",
+            // the two profiles setting X differently (no longer refused)
+            "POST /api/agents",
+            "PUT /api/agents/ag-3",
             "POST /api/agents",
             "PUT /api/agents/ag-3",
             "POST /api/agents",
@@ -550,18 +553,23 @@ async fn agents_on_own_machines() {
             None => serde_json::Value::Null,
         })
         .collect();
-    assert_eq!(maps.len(), 3, "{maps:?}");
+    assert_eq!(maps.len(), 4, "{maps:?}");
+    // profiles setting X differently are saved in their order (the first one wins)
     assert_eq!(
         maps[0]["ag-3"],
+        json!({"subscription": "", "profiles": ["user-gitea", "user-other"]})
+    );
+    assert_eq!(
+        maps[1]["ag-3"],
         json!({"subscription": "", "profiles": ["user-docs", "user-gitea"]})
     );
     assert_eq!(
-        maps[1]["ag-4"],
+        maps[2]["ag-4"],
         json!({"subscription": "claude_max", "profiles": ["user-docs"]})
     );
     // ag-1 saved without anything keeps an explicit empty entry, so the machine does not wait for
     // one (HOME-122)
-    assert_eq!(maps[2]["ag-1"], json!({"subscription": "", "profiles": []}));
+    assert_eq!(maps[3]["ag-1"], json!({"subscription": "", "profiles": []}));
 
     // shared providers are refused for non-Pi CLIs, both on save and in the model picker
     let (_, loc, _) = call(

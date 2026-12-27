@@ -1233,6 +1233,8 @@ pub fn apply(env: &mut EnvMap, cli: &str, mut args: Vec<String>) -> Result<Vec<S
     let mut applied: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     let mut names: HashSet<String> = HashSet::new();
+    // variable -> the profile whose value is used (the first in `requested` that sets it)
+    let mut set_by: std::collections::HashMap<String, String> = Default::default();
     let mut servers: Vec<(String, Value, String)> = Vec::new();
     for profile in &requested {
         let entry = if profiles::profile_name_ok(profile) {
@@ -1245,6 +1247,7 @@ pub fn apply(env: &mut EnvMap, cli: &str, mut args: Vec<String>) -> Result<Vec<S
             continue;
         };
         let mut changed: Vec<String> = Vec::new();
+        let mut lost: Vec<String> = Vec::new();
         if let Some(vars) = entry.get("vars").and_then(Value::as_object) {
             for (name, value) in vars {
                 let Some(value) = value.as_str() else {
@@ -1256,23 +1259,29 @@ pub fn apply(env: &mut EnvMap, cli: &str, mut args: Vec<String>) -> Result<Vec<S
                 {
                     continue;
                 }
-                if env.get(name).is_some_and(|old| old != value) && !names.contains(name) {
+                if let Some(winner) = set_by.get(name) {
+                    if env.get(name).is_some_and(|v| v != value) {
+                        lost.push(format!("{name} ('{winner}' wins)"));
+                    }
+                    continue;
+                }
+                if env.get(name).is_some_and(|old| old != value) {
                     changed.push(name.clone());
                 }
                 env.insert(name.clone(), value.to_string());
                 names.insert(name.clone());
+                set_by.insert(name.clone(), profile.clone());
             }
         }
         if let Some(mcp) = entry.get("mcp").and_then(Value::as_object) {
             for (server, cfg) in mcp {
-                if let Some(pos) = servers.iter().position(|(n, _, _)| n == server) {
+                if let Some((_, _, prev)) = servers.iter().find(|(n, _, _)| n == server) {
                     if task {
-                        let prev = servers[pos].2.clone();
                         warn(&format!(
-                            "MCP server {server} of profile '{profile}' replaces the one of profile '{prev}'"
+                            "MCP server {server} of profile '{profile}' is not used: profile '{prev}' comes first and wins"
                         ));
                     }
-                    servers.remove(pos);
+                    continue;
                 }
                 servers.push((server.clone(), cfg.clone(), profile.clone()));
             }
@@ -1284,6 +1293,13 @@ pub fn apply(env: &mut EnvMap, cli: &str, mut args: Vec<String>) -> Result<Vec<S
             warn(&format!(
                 "profile '{profile}' overrides {} (the profile wins)",
                 sorted.join(", ")
+            ));
+        }
+        if task && !lost.is_empty() {
+            lost.sort();
+            warn(&format!(
+                "profile '{profile}': {} not applied, an earlier source wins",
+                lost.join(", ")
             ));
         }
     }
@@ -1414,6 +1430,47 @@ mod tests {
         assert_eq!(args, ["-p"]);
         assert_eq!(e["SMOKE_VAR"], "from-profile");
         assert!(e["AGENT_SANDBOX_PASS_ENV"].contains("SMOKE_VAR"));
+    }
+
+    #[test]
+    fn subscription_then_shared_provider_then_profiles_first_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let write = |name: &str, doc: &str| std::fs::write(profiles.join(name), doc).unwrap();
+        write("sub_max.json", r#"{"vars":{"X":"sub"}}"#);
+        write(
+            "shared_gw.json",
+            r#"{"vars":{"X":"shared","S":"shared"},"mcp":{}}"#,
+        );
+        write(
+            "a.json",
+            r#"{"vars":{"X":"a","S":"a","A":"a"},"mcp":{"docs":{"url":"https://a"}}}"#,
+        );
+        write(
+            "b.json",
+            r#"{"vars":{"A":"b","B":"b"},"mcp":{"docs":{"url":"https://b"}}}"#,
+        );
+        write(
+            "agents.map",
+            r#"{"ag1":{"subscription":"max","shared":"gw","profiles":["a","b"]}}"#,
+        );
+        let dir_s = profiles.to_str().unwrap();
+        assert_eq!(
+            profiles::agent_chain("ag1", dir_s).unwrap(),
+            ["sub_max", "shared_gw", "a", "b"]
+        );
+        let mut e = env(&[
+            ("AGENT_PROFILES_DIR", dir_s),
+            ("MULTICA_AGENT_ID", "ag1"),
+            ("MULTICA_TASK_ID", "t"),
+        ]);
+        apply(&mut e, "claude", vec![]).unwrap();
+        let got: Vec<_> = ["X", "S", "A", "B"]
+            .iter()
+            .map(|k| e[*k].as_str())
+            .collect();
+        assert_eq!(got, ["sub", "shared", "a", "b"]);
     }
 
     #[test]
