@@ -88,6 +88,8 @@ pub struct Config {
     /// Endpoints the portal asks for subscription plan limits (`off` disables one).
     pub portal_claude_limits_url: String,
     pub portal_opencode_go_url: String,
+    /// `{domain}` = the login's GitHub domain (`github.com` or a GHE.com enterprise).
+    pub portal_copilot_usage_url: String,
     /// Fallback for Claude plan limits: a 1-token Messages API request whose
     /// `anthropic-ratelimit-unified-*` response headers carry the windows (`off` disables it).
     pub portal_claude_probe_url: String,
@@ -311,6 +313,10 @@ impl Config {
             portal_opencode_go_url: r.string(
                 "FLEET_PORTAL_OPENCODE_GO_URL",
                 "https://opencode.ai/zen/go/v1/usage",
+            ),
+            portal_copilot_usage_url: r.string(
+                "FLEET_PORTAL_COPILOT_USAGE_URL",
+                "https://api.{domain}/copilot_internal/user",
             ),
             portal_claude_probe_url: r.string(
                 "FLEET_PORTAL_CLAUDE_PROBE_URL",

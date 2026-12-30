@@ -8,7 +8,9 @@
 //!   (`CLAUDE_CODE_OAUTH_TOKEN`, or the `anthropic` OAuth login in a Pi/Oh My Pi login file while
 //!   its access token is valid — never refreshed here, that would rotate the CLI's refresh token);
 //! - OpenCode Go: `GET https://opencode.ai/zen/go/v1/usage` with the key (`OPENCODE_API_KEY`, or the
-//!   `opencode-go` entry of a Pi/Oh My Pi login file).
+//!   `opencode-go` entry of a Pi/Oh My Pi login file);
+//! - GitHub Copilot: `GET https://api.<domain>/copilot_internal/user` with the GitHub token of a
+//!   Pi/Oh My Pi login file (github.com or a GHE.com enterprise).
 //!
 //! The requests, the Messages API fallback for Anthropic's strict usage endpoint
 //! (`FLEET_PORTAL_CLAUDE_PROBE_MODEL`, a Haiku by default) and the per-credential cache live in the
@@ -17,7 +19,7 @@
 //! Answers are cached per credential for [`TTL`]; a failed request keeps showing the last good
 //! windows (marked stale). Each subscription is therefore shown once, also when no machine runs.
 //! `FLEET_PORTAL_CLAUDE_LIMITS_URL` / `FLEET_PORTAL_CLAUDE_PROBE_URL` /
-//! `FLEET_PORTAL_OPENCODE_GO_URL` override the endpoints (`off` disables one).
+//! `FLEET_PORTAL_OPENCODE_GO_URL` / `FLEET_PORTAL_COPILOT_USAGE_URL` override the endpoints (`off` disables one).
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -35,6 +37,7 @@ pub const TTL: Duration = Duration::from_secs(300);
 pub const MIN_REFRESH: Duration = Duration::from_secs(30);
 pub const CLAUDE_LABEL: &str = "Plan limits";
 pub const GO_LABEL: &str = "OpenCode Go";
+pub const COPILOT_LABEL: &str = "GitHub Copilot";
 
 /// The credentials of a subscription that have limits to ask for.
 pub fn credentials(sub: &Subscription, now: f64) -> Vec<(Kind, String)> {
@@ -75,6 +78,9 @@ pub fn credentials(sub: &Subscription, now: f64) -> Vec<(Kind, String)> {
         {
             out.push((Kind::Claude, t.to_string()));
         }
+        if let Some(c) = plan_limits::copilot_credential(&file) {
+            out.push((Kind::Copilot, c));
+        }
     }
     let mut seen = Vec::new();
     out.retain(|item| {
@@ -99,6 +105,7 @@ pub fn endpoints(cfg: &api::Config) -> Endpoints {
         claude_probe_url: cfg.portal_claude_probe_url.clone(),
         claude_probe_model: cfg.portal_claude_probe_model.clone(),
         go_url: cfg.portal_opencode_go_url.clone(),
+        copilot_url: cfg.portal_copilot_usage_url.clone(),
         user_agent: "multica-fleet-portal".into(),
     }
 }
@@ -128,6 +135,7 @@ pub async fn of_subscription(
         let (label, key_hint) = match kind {
             Kind::Claude => (CLAUDE_LABEL, String::new()),
             Kind::Go => (GO_LABEL, key_hint(&cred)),
+            Kind::Copilot => (COPILOT_LABEL, String::new()),
         };
         out.push((
             label,
@@ -176,6 +184,12 @@ mod tests {
         assert_eq!(
             credentials(&sub(&[("PI_AUTH_JSON", file)]), 3_000_000.0),
             [(Kind::Go, "go-1".into())]
+        );
+        let copilot = r#"{"github-copilot": {"type": "oauth", "refresh": "ghu_x", "access": "t",
+                          "expires": 1000, "enterpriseUrl": "acme.ghe.com"}}"#;
+        assert_eq!(
+            credentials(&sub(&[("PI_AUTH_JSON", copilot)]), 3_000_000.0),
+            [(Kind::Copilot, "acme.ghe.com ghu_x".into())]
         );
         assert!(
             credentials(&sub(&[("OTHER", "x"), ("OMP_AUTH_JSON", "not json")]), 0.0).is_empty()

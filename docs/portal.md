@@ -267,9 +267,12 @@ the CLI exchanges the GitHub token (`https://api.<domain>/copilot_internal/v2/to
 whenever it has run out; the GitHub token does not rotate, so copies on several machines do not log
 each other out. The login only ends when the GitHub token is revoked or the Copilot seat is
 removed. The login expiry status therefore ignores the Copilot token's `expires` when a GitHub
-token is present (an idle Copilot login is not "expired"). The model list offers only the models
-the Copilot plan enables (`availableModelIds`, as `github-copilot/<model>`); a machine whose profile
-restricts egress must allow `github.com`/`api.github.com` (or `<domain>`/`api.<domain>`) and the
+token is present (an idle Copilot login is not "expired"). With such a subscription picked, the
+Agents dialog lists only the models the Copilot plan or enterprise policy enables
+(`availableModelIds`, as `github-copilot/<model>`), read from the machine's shared login file (Pi
+updates the list on every token refresh), else from the portal's stored copy, plus the models of
+other logins in the same file. A login file without `availableModelIds` keeps what the CLI
+reported. The Usage page shows the seat's monthly quota (see below). A machine whose profile restricts egress must allow `github.com`/`api.github.com` (or `<domain>`/`api.<domain>`) and the
 Copilot API hosts (`*.githubcopilot.com`, `copilot-api.<domain>`).
 
 On the machine, `agent-env-profile` (`fleet-agent env-profile`) removes the login-file variable from the CLI's environment.
@@ -403,8 +406,8 @@ Models without a catalog hide that dropdown. When a shared provider is picked, o
 omitted and a model is required; if discovery has none (or fails) the CRD's model catalog is used.
 The discovery is a round trip
 through the machine's daemon (up to a few seconds), so the agents page never waits for it: the
-dropdown is fetched from `GET /agents/models?ws=…&runtime=…&current=…&thinking=…` when the dialog opens and
-again whenever the CLI is changed. An agent's current model stays selected while its own CLI is
+dropdown is fetched from `GET /agents/models?ws=…&runtime=…&current=…&thinking=…&shared=…&subscription=…`
+when the dialog opens and again whenever the CLI or subscription is changed. An agent's current model stays selected while its own CLI is
 picked, also when the CLI does not list it ("not offered by this CLI"), so saving never drops it
 silently. A runtime that is offline, has no model selection (`supported: false`) or whose
 discovery failed shows the reason under the dropdown (only "Default of the CLI" is offered).
@@ -415,7 +418,8 @@ then runtimes and agents, then each agent's env and latest task.
 ## Usage page
 
 The Usage page shows how much of each plan's limit windows is used and when it resets: Claude
-**5 hours** and **week**, OpenCode Go **5 hours**, **week** and **month**, each as a meter with the
+**5 hours** and **week**, OpenCode Go **5 hours**, **week** and **month**, GitHub Copilot's monthly
+quota (premium requests, or AI credits on token-billed plans), each as a meter with the
 used percent and "resets in … (time)". Per-model weekly windows and token statistics are not
 collected or shown.
 
@@ -424,16 +428,20 @@ collected or shown.
   (`crates/portal/src/limits.rs`, cached 5 min per credential, last good answer kept when a request
   fails): Claude's OAuth usage endpoint for `CLAUDE_CODE_OAUTH_TOKEN` (and a Pi/Oh My Pi login
   file's valid `anthropic` OAuth access token — never refreshed), OpenCode Go's usage endpoint for
-  `OPENCODE_API_KEY` and the `opencode-go` key of a login file. Each credential key is shown once,
+  `OPENCODE_API_KEY` and the `opencode-go` key of a login file, GitHub's
+  `https://api.<domain>/copilot_internal/user` for the `github-copilot` login of a login file
+  (`<domain>` = `github.com` or the login's enterprise; only `*.ghe.com` hosts are asked). Each credential key is shown once,
   also when no machine runs; subscriptions using the same key are bundled in one entry with their
   names listed (e.g. `pi-opencode-go`, `pi-go`). Only when the portal has no answer, a
   machine's report of the same subscription is used (`fleet-agent` labels profile tokens
   `agent profile sub_<cli>_<name>`).
-  Endpoints: `FLEET_PORTAL_CLAUDE_LIMITS_URL`, `FLEET_PORTAL_OPENCODE_GO_URL` (`off` disables).
+  Endpoints: `FLEET_PORTAL_CLAUDE_LIMITS_URL`, `FLEET_PORTAL_OPENCODE_GO_URL`,
+  `FLEET_PORTAL_COPILOT_USAGE_URL` (with `{domain}`; `off` disables).
 - **Machines: only their own CLI logins.** `fleet-agent`'s `GET /v1/usage`
   (`crates/fleet-agent/src/usage.rs`) finds the logins on the machine — Claude's `.credentials.json`
   in `~/.claude` and the per-agent homes, the `opencode-go` key of Pi's / Oh My Pi's
-  `auth.json` (and Oh My Pi's `agent.db`, read with `sqlite3`), `CLAUDE_CODE_OAUTH_TOKEN` /
+  `auth.json` (and Oh My Pi's `agent.db`, read with `sqlite3`), the `github-copilot` login of the
+  same `auth.json` files (not of `agent.db`), `CLAUDE_CODE_OAUTH_TOKEN` /
   `OPENCODE_API_KEY` in its environment and the agent profiles — and asks the providers with the
   same `plan-limits` crate as the portal (cached per credential for
   `FLEET_AGENT_USAGE_CACHE_SECONDS`, 300). Subscriptions are left out of the machine sections; a

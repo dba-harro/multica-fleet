@@ -5,7 +5,7 @@
 
 {% macro agent_model_fields(ag) %}
       <label class="full">Model <small>the models the chosen CLI offers</small>
-        <span class="model-picker" data-models="/agents/models?ws={{ ws }}" data-runtime="{{ ag.runtime_id }}" data-current="{{ ag.model }}" data-thinking-current="{{ ag.thinking_level }}" data-shared-fixed="{{ ag.shared }}"><select name="model"><option value="">Default of the CLI</option>{% if !ag.model.is_empty() %}<option value="{{ ag.model }}" selected>{{ ag.model }}</option>{% endif %}</select><small class="hint loading"><span class="spinner" aria-hidden="true"></span> Loading the CLI's models…</small></span>
+        <span class="model-picker" data-models="/agents/models?ws={{ ws }}" data-runtime="{{ ag.runtime_id }}" data-current="{{ ag.model }}" data-thinking-current="{{ ag.thinking_level }}" data-shared-fixed="{{ ag.shared }}" data-subscription-id="{{ ag.subscription }}"><select name="model"><option value="">Default of the CLI</option>{% if !ag.model.is_empty() %}<option value="{{ ag.model }}" selected>{{ ag.model }}</option>{% endif %}</select><small class="hint loading"><span class="spinner" aria-hidden="true"></span> Loading the CLI's models…</small></span>
       </label>
       <label class="full">Direct handoff threshold <small>tokens; empty = installation default. Sessions above it continue with a digest instead of a native session. Passed as HANDOFF_DIRECT_MAX_TOKENS to this agent's tasks.</small>
         <input name="handoff_direct_max_tokens" type="number" min="1" step="1" inputmode="numeric" value="{{ ag.handoff_direct_max_tokens }}" placeholder="installation default">

@@ -2392,6 +2392,9 @@ struct ModelsQuery {
     /// Pick only this shared provider's models, taken from its CRD catalog.
     #[serde(default)]
     shared: String,
+    /// The picked personal subscription (id); a GitHub Copilot login limits the list.
+    #[serde(default)]
+    subscription: String,
 }
 
 pub struct ThinkingView {
@@ -2488,6 +2491,85 @@ pub fn shared_models(
         .collect()
 }
 
+const COPILOT: &str = "github-copilot";
+
+/// The models a subscription with a GitHub Copilot login can use; `None` when its login file has no
+/// such login. The plan or enterprise policy enables only some of Copilot's models: Pi records them
+/// on login and on every token refresh (`availableModelIds`) and offers only those, while the
+/// machine's discovery runs without the subscription's login file and may list the whole catalog.
+/// Models of providers the login file has no login for are left out. A login without the list (from
+/// before Pi recorded it, or of a CLI that does not) keeps the discovered Copilot models.
+pub fn copilot_login_models(
+    login_file: &str,
+    discovered: &[ModelEntry],
+) -> Option<Vec<ModelEntry>> {
+    let doc: Value = serde_json::from_str(login_file).ok()?;
+    let logins = doc.as_object()?;
+    let copilot = logins.get(COPILOT)?;
+    let known = models_of_shared(discovered, COPILOT);
+    let mut out: Vec<ModelEntry> = match copilot["availableModelIds"].as_array() {
+        Some(ids) => ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|id| {
+                let full = format!("{COPILOT}/{id}");
+                known
+                    .iter()
+                    .find(|m| m.id == full)
+                    .cloned()
+                    .unwrap_or_else(|| ModelEntry {
+                        id: full.clone(),
+                        label: full,
+                        provider: COPILOT.into(),
+                        ..Default::default()
+                    })
+            })
+            .collect(),
+        None => known,
+    };
+    for provider in logins.keys().filter(|p| *p != COPILOT) {
+        out.extend(models_of_shared(discovered, provider));
+    }
+    Some(out)
+}
+
+/// The login files of a picked subscription, best first: the machine's shared one (its CLI keeps it
+/// current), then the portal's stored copy.
+async fn subscription_login_files(st: &AppState, a: &Account, id: &str) -> Vec<String> {
+    let stored = match crate::secrets::load_profiles(st, &a.name_any()).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::warn!(subscription = id, error = %e.1, "loading the subscription for its models failed");
+            return vec![];
+        }
+    };
+    let Some(sub) = crate::subscriptions::subscriptions_of(&stored)
+        .into_iter()
+        .find(|s| s.id == id)
+    else {
+        return vec![];
+    };
+    let copy = ["PI_AUTH_JSON", "OMP_AUTH_JSON"]
+        .iter()
+        .find_map(|v| sub.vars.get(*v).cloned());
+    let Some(copy) = copy else {
+        return vec![];
+    };
+    let mut out = vec![];
+    if let Some(machine) = &sub.machine {
+        let ns = api::account_namespace(&a.name_any());
+        // a failure is logged there; the stored copy is used then
+        if let Ok(live) =
+            st.0.agent_login_file(&ns, machine, &sub.harness, Some(&sub.id))
+                .await
+        {
+            out.push(live);
+        }
+    }
+    out.push(copy);
+    out
+}
+
 /// The model dropdown of a form, loaded when its dialog opens and whenever its CLI changes: asks
 /// the runtime's CLI (through Multica and the machine's daemon) which models it offers. Never
 /// blocks the page itself.
@@ -2539,12 +2621,21 @@ async fn models(
         }
         Some(p)
     };
-    let found = join_all(
-        runtimes
-            .iter()
-            .map(|r| discover_models(&c, &q.ws, &r.id, r.status == "online")),
-    )
-    .await;
+    let logins = async {
+        if shared.is_empty() && !q.subscription.is_empty() {
+            subscription_login_files(&st, &a, &q.subscription).await
+        } else {
+            vec![]
+        }
+    };
+    let (found, logins) = tokio::join!(
+        join_all(
+            runtimes
+                .iter()
+                .map(|r| discover_models(&c, &q.ws, &r.id, r.status == "online")),
+        ),
+        logins
+    );
     let lists: Vec<&[ModelEntry]> = found
         .iter()
         .filter(|d| d.supported)
@@ -2564,7 +2655,11 @@ async fn models(
             })
             .map(|p| p.name_any())
             .collect();
-        (without_shared(&discovered, &names), false)
+        let offered = without_shared(&discovered, &names);
+        let copilot = logins
+            .iter()
+            .find_map(|f| copilot_login_models(f, &offered));
+        (copilot.unwrap_or(offered), false)
     };
     let hint = if shared_active || !models.is_empty() {
         String::new()
@@ -2633,6 +2728,41 @@ mod tests {
     #[test]
     fn urls_and_profile_lists() {
         assert_eq!(urlencode("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn copilot_subscription_lists_only_its_enabled_models() {
+        let entry = |id: &str, provider: &str| ModelEntry {
+            id: id.into(),
+            label: format!("label {id}"),
+            provider: provider.into(),
+            ..Default::default()
+        };
+        let discovered = [
+            entry("github-copilot/gpt-a", "github-copilot"),
+            entry("github-copilot/gpt-b", "github-copilot"),
+            entry("anthropic/claude-x", "anthropic"),
+            entry("opencode/free", "opencode"),
+        ];
+        let ids = |file: &str| {
+            copilot_login_models(file, &discovered)
+                .map(|l| l.into_iter().map(|m| m.id).collect::<Vec<_>>())
+        };
+        // the enabled models only, also one the discovery (without this login) did not list
+        assert_eq!(
+            ids(r#"{"github-copilot": {"availableModelIds": ["gpt-b", "gpt-new"]}}"#).unwrap(),
+            ["github-copilot/gpt-b", "github-copilot/gpt-new"]
+        );
+        // other logins of the file keep their models
+        assert_eq!(
+            ids(r#"{"anthropic": {}, "github-copilot": {"availableModelIds": ["gpt-a"]}}"#)
+                .unwrap(),
+            ["github-copilot/gpt-a", "anthropic/claude-x"]
+        );
+        // no recorded list: what the CLI reported
+        assert_eq!(ids(r#"{"github-copilot": {}}"#).unwrap().len(), 2);
+        assert_eq!(ids(r#"{"anthropic": {}}"#), None);
+        assert_eq!(ids("not json"), None);
     }
 
     #[test]

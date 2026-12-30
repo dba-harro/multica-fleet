@@ -13,7 +13,9 @@
 //!   `CLAUDE_CODE_OAUTH_TOKEN` in fleet-agent's environment and in the agent profiles;
 //! - OpenCode Go: the `opencode-go` key of Pi's and Oh My Pi's `auth.json` (and Oh My Pi's
 //!   `agent.db`, read with the `sqlite3` CLI) in the same homes, `OPENCODE_API_KEY` in the
-//!   environment and in the agent profiles.
+//!   environment and in the agent profiles;
+//! - GitHub Copilot: the `github-copilot` login (github.com or a GHE.com enterprise) of Pi's and Oh
+//!   My Pi's `auth.json` in the same homes and of the subscriptions' shared login files.
 //!
 //! Values from agent profiles are labelled `agent profile <name>, …`, so the portal recognises
 //! subscriptions (`sub_<id>`). Answers are cached per credential
@@ -365,6 +367,41 @@ pub async fn go_keys(src: &Sources) -> Vec<Found> {
     found
 }
 
+/// Every distinct GitHub Copilot login on this machine. A subscription's shared login file gets the
+/// label of its profile entry, so the portal recognises it (also when agent homes link to it).
+pub fn copilot_logins(src: &Sources, subscriptions_dir: &Path) -> Vec<Found> {
+    let mut files = vec![];
+    let own_real = canonical(&src.home);
+    let mut homes = vec![(src.home.clone(), String::new())];
+    for h in agent_homes(src) {
+        if canonical(&h) != own_real {
+            let suffix = format!(" ({})", base_name(&h));
+            homes.push((h, suffix));
+        }
+    }
+    for (home, suffix) in homes {
+        for cli in ["pi", "omp"] {
+            files.push((
+                home.join(format!(".{cli}/agent/auth.json")),
+                format!("{cli}{suffix}"),
+            ));
+        }
+    }
+    for info in crate::login_files::scan(subscriptions_dir) {
+        files.push((
+            subscriptions_dir.join(&info.subscription).join("auth.json"),
+            format!("agent profile sub_{}", info.subscription),
+        ));
+    }
+    let mut found = vec![];
+    for (path, source) in files {
+        if let Some(cred) = read_json(&path).and_then(|d| plan_limits::copilot_credential(&d)) {
+            add(&mut found, &cred, source, true);
+        }
+    }
+    found
+}
+
 /// A short, stable id of a credential that does not reveal it.
 fn cred_id(cred: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -400,7 +437,7 @@ async fn groups(st: &AgentState, kind: Kind, found: Vec<Found>) -> Vec<LimitGrou
             // a refused machine login is worth showing
             Kind::Claude => !(c.nothing_to_show() && !f.login_file),
             // a key without Go subscription is not a Go login
-            Kind::Go => !c.nothing_to_show(),
+            Kind::Go | Kind::Copilot => !c.nothing_to_show(),
         })
         .map(|(f, c)| LimitGroup {
             id: cred_id(&f.cred),
@@ -416,21 +453,30 @@ async fn groups(st: &AgentState, kind: Kind, found: Vec<Found>) -> Vec<LimitGrou
         .collect()
 }
 
-/// The machine's plan limits: `{"generated_at", "claude_limits": [...], "opencode_go": [...]}`.
+/// The machine's plan limits: `{"generated_at", "claude_limits": [...], "opencode_go": [...],
+/// "github_copilot": [...]}`.
 pub async fn collect(st: &AgentState) -> Value {
     let claude = claude_tokens(&st.usage_sources);
     let go = go_keys(&st.usage_sources).await;
+    // without the subscriptions directory (no login-file subscription yet) only the homes count
+    let copilot = copilot_logins(&st.usage_sources, &st.subscriptions_dir);
     let keep: Vec<(Kind, String)> = claude
         .iter()
         .map(|f| (Kind::Claude, f.cred.clone()))
         .chain(go.iter().map(|f| (Kind::Go, f.cred.clone())))
+        .chain(copilot.iter().map(|f| (Kind::Copilot, f.cred.clone())))
         .collect();
-    let (claude, go) = tokio::join!(groups(st, Kind::Claude, claude), groups(st, Kind::Go, go));
+    let (claude, go, copilot) = tokio::join!(
+        groups(st, Kind::Claude, claude),
+        groups(st, Kind::Go, go),
+        groups(st, Kind::Copilot, copilot)
+    );
     st.limits.retain(&keep);
     json!({
         "generated_at": plan_limits::now_secs(),
         "claude_limits": claude,
         "opencode_go": go,
+        "github_copilot": copilot,
     })
 }
 
@@ -505,6 +551,28 @@ mod tests {
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].sources, ["pi (agent-x)"]);
         assert_eq!(g[1].sources, ["agent profile sub_claude_max"]);
+    }
+
+    #[test]
+    fn finds_copilot_logins_of_homes_and_subscriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let login = |token: &str| {
+            format!(
+                r#"{{"github-copilot": {{"type": "oauth", "refresh": "{token}", "enterpriseUrl": "acme.ghe.com"}}}}"#
+            )
+        };
+        write(&r.join("home/.pi/agent/auth.json"), &login("ghu_own"));
+        write(
+            &r.join("agent-homes/agent-x/.pi/agent/auth.json"),
+            &login("ghu_sub"),
+        );
+        write(&r.join("subs/pi_gh/auth.json"), &login("ghu_sub"));
+        let f = copilot_logins(&sources(r), &r.join("subs"));
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].cred, "acme.ghe.com ghu_own");
+        assert_eq!(f[0].sources, ["pi"]);
+        assert_eq!(f[1].sources, ["pi (agent-x)", "agent profile sub_pi_gh"]);
     }
 
     #[tokio::test]

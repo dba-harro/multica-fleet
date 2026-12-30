@@ -386,6 +386,17 @@
     return v.indexOf('shared:') === 0 ? v.slice(7) : '';
   }
 
+  // The picked personal subscription (its login decides which models it can use).
+  function selectedSubscription(form) {
+    var sub = form && form.querySelector('select[data-subscription]');
+    if (!sub) {
+      var box = form && form.querySelector('[data-models]');
+      return box ? (box.getAttribute('data-subscription-id') || '') : '';
+    }
+    var v = sub.value || '';
+    return v.indexOf('shared:') === 0 ? '' : v;
+  }
+
   function loadModels(box) {
     var form = box.closest('form');
     var rt = form && form.querySelector('select[name=runtime_id]');
@@ -409,6 +420,8 @@
     }
     var shared = selectedShared(form);
     box.dataset.shared = shared;
+    var subscription = selectedSubscription(form);
+    box.dataset.loadedSubscription = subscription;
     var seq = String(Number(box.dataset.seq || 0) + 1);
     box.dataset.seq = seq;
     box.dataset.loaded = '1';
@@ -421,7 +434,7 @@
     }
     var thinkingBox = form && form.querySelector('select[name=thinking_level]');
     var thinking = thinkingBox ? thinkingBox.value : (box.getAttribute('data-thinking-current') || '');
-    var url = box.dataset.models + '&runtime=' + encodeURIComponent(runtime) + '&current=' + encodeURIComponent(current || '') + '&thinking=' + encodeURIComponent(thinking || '') + '&shared=' + encodeURIComponent(shared || '');
+    var url = box.dataset.models + '&runtime=' + encodeURIComponent(runtime) + '&current=' + encodeURIComponent(current || '') + '&thinking=' + encodeURIComponent(thinking || '') + '&shared=' + encodeURIComponent(shared || '') + '&subscription=' + encodeURIComponent(subscription);
     fetchHtml(url, 25000)
       .then(function (html) { if (box.dataset.seq === seq) { box.innerHTML = html; } })
       .catch(function (err) {
@@ -497,12 +510,12 @@
       rt.dispatchEvent(new Event('change', { bubbles: true }));
     }
   }
-  // Switching between a personal subscription and a shared provider changes which models fit.
+  // Switching the subscription or shared provider changes which models fit.
   document.addEventListener('change', function (e) {
     if (!e.target.matches || !e.target.matches('select[data-subscription]')) return;
     var form = e.target.closest('form');
     var box = form && form.querySelector('[data-models]');
-    if (box && box.dataset.shared !== selectedShared(form)) loadModels(box);
+    if (box && (box.dataset.shared !== selectedShared(form) || box.dataset.loadedSubscription !== selectedSubscription(form))) loadModels(box);
   });
 
   document.addEventListener('change', function (e) {

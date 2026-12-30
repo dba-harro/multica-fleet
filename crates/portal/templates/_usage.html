@@ -74,6 +74,17 @@
       </div>
     </div>
     {% endif %}
+    {% if m.copilot_error.is_some() || !m.copilot.is_empty() %}
+    <div class="usage-section">
+      <div class="usage-head"><h3>GitHub Copilot</h3></div>
+      {% if let Some(e) = m.copilot_error %}<p class="hint error">{{ e }}</p>{% endif %}
+      <div class="limit-groups">
+        {% for g in m.copilot %}
+        {% call limit_group(g) %}{% endcall %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
   {% endif %}
   {% endif %}
   </div>

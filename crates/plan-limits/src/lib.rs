@@ -11,6 +11,8 @@
 //!   same windows. The usage endpoint is then left alone for its `Retry-After` (429) or
 //!   [`SCOPE_BACKOFF`] (403).
 //! - OpenCode Go: `GET https://opencode.ai/zen/go/v1/usage` with the key.
+//! - GitHub Copilot: `GET https://api.<domain>/copilot_internal/user` with the GitHub OAuth token of
+//!   a Pi/Oh My Pi login; `<domain>` is `github.com` or the login's GHE.com enterprise.
 //!
 //! [`Checker`] caches answers per credential and keeps the last good windows when a request fails
 //! (shown as stale).
@@ -68,11 +70,23 @@ pub struct LimitGroup {
 pub enum Kind {
     Claude,
     Go,
+    /// Credential made by [`copilot_credential`].
+    Copilot,
 }
 
 /// The windows that are shown: Claude 5 hours and week, OpenCode Go 5 hours, week and month.
 /// Per-model weekly windows (`seven_day_opus`, `seven_day_sonnet`) are left out.
-pub const SHOWN: &[&str] = &["five_hour", "seven_day", "rolling", "weekly", "monthly"];
+/// GitHub Copilot: the monthly quotas of the seat.
+pub const SHOWN: &[&str] = &[
+    "five_hour",
+    "seven_day",
+    "rolling",
+    "weekly",
+    "monthly",
+    "premium_interactions",
+    "chat",
+    "completions",
+];
 
 const CLAUDE_WINDOWS: &[(&str, &str)] = &[("five_hour", "5 hours"), ("seven_day", "Week")];
 /// `anthropic-ratelimit-unified-<claim>-*` response headers → window id and label.
@@ -87,6 +101,8 @@ const GO_WINDOWS: &[(&str, &str)] = &[
 pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const CLAUDE_PROBE_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const OPENCODE_GO_URL: &str = "https://opencode.ai/zen/go/v1/usage";
+/// `{domain}` is replaced by the login's GitHub domain.
+pub const COPILOT_USAGE_URL: &str = "https://api.{domain}/copilot_internal/user";
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// How long the usage endpoint is skipped after a 429 without `Retry-After`.
@@ -103,6 +119,54 @@ pub const NO_SCOPE: &str =
 /// Message of a key without an OpenCode Go subscription (403): not a Go login.
 pub const NO_GO: &str = "no OpenCode Go subscription for this key";
 
+/// Message of a Copilot seat without any quota in GitHub's answer.
+const NO_COPILOT_QUOTA: &str = "GitHub reports no quota for this Copilot seat";
+
+/// Window status of a quota without a limit.
+pub const UNLIMITED: &str = "unlimited";
+/// Window status of a used-up quota whose further use is allowed (and billed).
+pub const OVERAGE: &str = "overage";
+
+/// The GitHub domain of a Copilot login's `enterpriseUrl` (a URL or a bare domain; empty =
+/// github.com). Only GitHub's own hosts are accepted: the value comes from a user's login file and
+/// the GitHub token is sent there.
+fn copilot_domain(enterprise_url: &str) -> Option<String> {
+    let s = enterprise_url.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Some("github.com".into());
+    }
+    let s = s.strip_prefix("https://").unwrap_or(&s);
+    let host = s.strip_suffix('/').unwrap_or(s);
+    if host == "github.com" {
+        return Some(host.into());
+    }
+    let tenant = host.strip_suffix(".ghe.com")?;
+    (!tenant.is_empty()
+        && tenant
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    .then(|| host.to_string())
+}
+
+/// The [`Kind::Copilot`] credential of a Pi/Oh My Pi login file: `<domain> <GitHub token>`. The
+/// GitHub token (`refresh`) does not rotate, so asking with it does not log the CLI out.
+pub fn copilot_credential(login_file: &Value) -> Option<String> {
+    let e = &login_file["github-copilot"];
+    if e["type"] != "oauth" {
+        return None;
+    }
+    let token = e["refresh"].as_str().map(str::trim)?;
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return None;
+    }
+    let url = e["enterpriseUrl"].as_str().unwrap_or_default();
+    let Some(domain) = copilot_domain(url) else {
+        tracing::warn!(enterprise_url = %url, "copilot login is not for github.com or a GHE.com enterprise");
+        return None;
+    };
+    Some(format!("{domain} {token}"))
+}
+
 /// Where to ask; `off` disables an endpoint.
 #[derive(Clone, Debug)]
 pub struct Endpoints {
@@ -111,6 +175,8 @@ pub struct Endpoints {
     pub claude_probe_url: String,
     pub claude_probe_model: String,
     pub go_url: String,
+    /// `{domain}` = the login's GitHub domain.
+    pub copilot_url: String,
     pub user_agent: String,
 }
 
@@ -121,6 +187,7 @@ impl Default for Endpoints {
             claude_probe_url: CLAUDE_PROBE_URL.into(),
             claude_probe_model: "claude-haiku-5-5".into(),
             go_url: OPENCODE_GO_URL.into(),
+            copilot_url: COPILOT_USAGE_URL.into(),
             user_agent: "multica-fleet".into(),
         }
     }
@@ -131,6 +198,7 @@ impl Endpoints {
         match kind {
             Kind::Claude => self.claude_usage_url != "off" || self.claude_probe_url != "off",
             Kind::Go => self.go_url != "off",
+            Kind::Copilot => self.copilot_url != "off",
         }
     }
 }
@@ -177,6 +245,7 @@ pub fn windows(payload: &Value, kind: Kind) -> Vec<Window> {
     let (root, spec, pct, reset) = match kind {
         Kind::Claude => (payload, CLAUDE_WINDOWS, "utilization", "resets_at"),
         Kind::Go => (&payload["usage"], GO_WINDOWS, "percent", "resetsAt"),
+        Kind::Copilot => return copilot_windows(payload),
     };
     spec.iter()
         .filter_map(|(id, label)| {
@@ -189,12 +258,61 @@ pub fn windows(payload: &Value, kind: Kind) -> Vec<Window> {
                 status: match kind {
                     Kind::Claude if percent >= 100.0 => "rate-limited".into(),
                     Kind::Claude => "ok".into(),
-                    Kind::Go => e["status"].as_str().unwrap_or_default().to_string(),
+                    _ => e["status"].as_str().unwrap_or_default().to_string(),
                 },
                 resets_at: parse_time(&e[reset]),
             })
         })
         .collect()
+}
+
+/// The monthly quotas in a `copilot_internal/user` answer. Premium requests are called AI credits on
+/// token-billed plans; chat and completions are shown only when the plan limits them.
+fn copilot_windows(payload: &Value) -> Vec<Window> {
+    let resets_at = parse_time(&payload["quota_reset_date_utc"]).or_else(|| {
+        let day = payload["quota_reset_date"].as_str()?;
+        parse_time(&Value::from(day))
+            .or_else(|| parse_time(&Value::from(format!("{day}T00:00:00Z"))))
+    });
+    let credits = payload["token_based_billing"] == true;
+    [
+        (
+            "premium_interactions",
+            if credits {
+                "AI credits"
+            } else {
+                "Premium requests"
+            },
+        ),
+        ("chat", "Chat"),
+        ("completions", "Completions"),
+    ]
+    .iter()
+    .filter_map(|(id, label)| {
+        let q = &payload["quota_snapshots"][*id];
+        let window = |percent: f64, status: &str, resets_at| Window {
+            id: id.to_string(),
+            label: label.to_string(),
+            percent,
+            status: status.into(),
+            resets_at,
+        };
+        if q["unlimited"] == true {
+            return (*id == "premium_interactions").then(|| window(0.0, UNLIMITED, None));
+        }
+        // no entitlement: the plan has no such quota, not a used-up one
+        if q["entitlement"].as_f64()? <= 0.0 {
+            return None;
+        }
+        let percent = (100.0 - q["percent_remaining"].as_f64()?).clamp(0.0, 100.0);
+        let status = match percent >= 100.0 {
+            true if q["overage_permitted"] == true => OVERAGE,
+            true => "rate-limited",
+            false => "ok",
+        };
+        Some(window(percent, status, resets_at))
+    })
+    .collect()
 }
 
 /// The Claude windows in Messages API response headers (`anthropic-ratelimit-unified-*`;
@@ -263,9 +381,13 @@ pub async fn fetch(
     kind: Kind,
     cred: &str,
 ) -> Result<Vec<Window>, Failure> {
+    let (url, token) = match (kind, cred.split_once(' ')) {
+        (Kind::Copilot, Some((domain, token))) => (url.replace("{domain}", domain), token),
+        _ => (url.to_string(), cred),
+    };
     let mut req = http
-        .get(url)
-        .bearer_auth(cred)
+        .get(&url)
+        .bearer_auth(token)
         .header("Accept", "application/json")
         .header("User-Agent", user_agent)
         .timeout(TIMEOUT);
@@ -284,6 +406,8 @@ pub async fn fetch(
             (Kind::Claude, 429) => "rate limited by Anthropic · retrying later".into(),
             (Kind::Go, 401) => "key rejected or missing the usage:read permission".into(),
             (Kind::Go, 403) => NO_GO.into(),
+            (Kind::Copilot, 401) => "GitHub login expired or revoked · log in again".into(),
+            (Kind::Copilot, 403 | 404) => "no GitHub Copilot access for this login".into(),
             _ => format!("HTTP {status}"),
         };
         tracing::warn!(url = %url, kind = ?kind, status, message = %message, "plan limits request rejected");
@@ -300,6 +424,9 @@ pub async fn fetch(
     let w = windows(&payload, kind);
     if w.is_empty() {
         tracing::warn!(url = %url, kind = ?kind, status, "plan limits response has no windows");
+        if kind == Kind::Copilot && payload["quota_snapshots"].is_object() {
+            return Err(Failure::new(NO_COPILOT_QUOTA));
+        }
         return Err(Failure::new("unexpected response"));
     }
     Ok(w)
@@ -497,6 +624,9 @@ impl Checker {
             Kind::Go => fetch(http, &ep.go_url, &ep.user_agent, kind, cred)
                 .await
                 .map_err(|f| f.message),
+            Kind::Copilot => fetch(http, &ep.copilot_url, &ep.user_agent, kind, cred)
+                .await
+                .map_err(|f| f.message),
         };
         self.record(kind, cred, now, result)
     }
@@ -578,6 +708,102 @@ mod tests {
         );
         assert_eq!(w.len(), 3, "the monthly cap stays");
         assert_eq!(w[2].label, "Month");
+    }
+
+    #[test]
+    fn copilot_credentials_only_for_github_hosts() {
+        let cred = |url: Value| {
+            copilot_credential(&serde_json::json!({"github-copilot":
+                {"type": "oauth", "refresh": "ghu_x", "access": "t", "enterpriseUrl": url}}))
+        };
+        assert_eq!(cred(Value::Null).as_deref(), Some("github.com ghu_x"));
+        for ok in ["acme.ghe.com", "https://ACME.ghe.com/"] {
+            assert_eq!(cred(ok.into()).as_deref(), Some("acme.ghe.com ghu_x"));
+        }
+        for bad in [
+            "evil.test",
+            "evil.test/.ghe.com",
+            "a@evil.test#.ghe.com",
+            ".ghe.com",
+            "http://acme.ghe.com",
+        ] {
+            assert_eq!(cred(bad.into()), None, "{bad}");
+        }
+        assert_eq!(copilot_credential(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn copilot_quotas() {
+        let quota = |remaining: f64, overage: bool| {
+            serde_json::json!({
+                "quota_reset_date": "2027-01-01",
+                "quota_snapshots": {
+                    "premium_interactions": {"entitlement": 1000, "percent_remaining": remaining,
+                                             "unlimited": false, "overage_permitted": overage},
+                    "chat": {"entitlement": 0, "percent_remaining": 100, "unlimited": true},
+                    "completions": {"entitlement": 0, "percent_remaining": 0, "unlimited": false}
+                }
+            })
+        };
+        let w = windows(&quota(75.5, false), Kind::Copilot);
+        assert_eq!(
+            w.len(),
+            1,
+            "unlimited chat and quotas of other plans are left out"
+        );
+        assert_eq!(
+            (w[0].label.as_str(), w[0].percent, w[0].resets_at),
+            ("Premium requests", 24.5, Some(1798761600.0))
+        );
+        let full = |overage| windows(&quota(-3.0, overage), Kind::Copilot).remove(0);
+        assert_eq!(
+            (full(false).percent, full(false).status.as_str()),
+            (100.0, "rate-limited")
+        );
+        assert_eq!(full(true).status, OVERAGE);
+        let w = windows(
+            &serde_json::json!({"token_based_billing": true, "quota_snapshots":
+                {"premium_interactions": {"entitlement": 0, "unlimited": true}}}),
+            Kind::Copilot,
+        );
+        assert_eq!(
+            (w[0].label.as_str(), w[0].status.as_str()),
+            ("AI credits", UNLIMITED)
+        );
+    }
+
+    #[tokio::test]
+    async fn copilot_asks_the_enterprise_host() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/acme.ghe.com/copilot_internal/user"))
+            .and(header("authorization", "Bearer ghu_x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "quota_snapshots": {"premium_interactions":
+                    {"entitlement": 300, "percent_remaining": 60, "unlimited": false}}})))
+            .mount(&server)
+            .await;
+        let ep = Endpoints {
+            copilot_url: format!("{}/{{domain}}/copilot_internal/user", server.uri()),
+            ..Default::default()
+        };
+        let (http, c) = (reqwest::Client::new(), Checker::new());
+        let ask = |cred: &'static str| c.check(&http, &ep, Kind::Copilot, cred, Duration::ZERO);
+        assert_eq!(
+            ask("acme.ghe.com ghu_x").await.result.unwrap()[0].percent,
+            40.0
+        );
+        let refused = ask("github.com ghu_x").await;
+        assert!(
+            refused
+                .result
+                .as_ref()
+                .unwrap_err()
+                .contains("no GitHub Copilot access")
+        );
+        assert!(!refused.nothing_to_show());
     }
 
     #[test]

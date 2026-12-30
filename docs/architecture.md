@@ -23,7 +23,7 @@ rejected (per-task pods, a daemon "worker mode") are listed in the open points i
 | **fleet-agent** (`crates/fleet-agent`) | inside every machine pod | Token-authenticated HTTP server: `/healthz`, daemon `/health` proxy (`/v1/status`), drain, disk usage, CPU/memory/process/network history (`/v1/stats`), plan limits of the machine's CLI logins (`/v1/usage`), running agent CLIs with their context window usage and history (`/v1/tasks`, `context.rs`), workspace data scan/delete (`/v1/workspaces`), maintenance actions (`/v1/maintenance`), subscription login files (`/v1/login-file(s)`), PTY terminal over WebSocket, file upload; syncs the mounted profiles into the runner home; subcommands for the task-start shims (`env-profile`, `cold-resume`, `handoff`, `history`, `cli-proxy`, `profiles-summary`, `sync-profiles`). |
 | **api** (`crates/api`) | library | CRD types, shared config (`FLEET_*`), pure helpers (agent tokens, URLs, quantities), CRD generation (`crdgen`). |
 | **multica-client** (`crates/multica-client`) | library | The handful of Multica REST calls the controller and portal make with a user's key. |
-| **plan-limits** (`crates/plan-limits`) | library | Claude and OpenCode Go plan-limit windows (usage endpoints, Messages API fallback, per-credential cache), shared by the portal and fleet-agent. |
+| **plan-limits** (`crates/plan-limits`) | library | Claude, OpenCode Go and GitHub Copilot plan-limit windows (usage endpoints, Messages API fallback, per-credential cache), shared by the portal and fleet-agent. |
 
 Everything is Rust. The portal is server-rendered (askama + htmx), no SPA and no inline
 JavaScript — the CSP is `default-src 'self'`.

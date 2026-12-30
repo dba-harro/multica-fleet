@@ -11,7 +11,8 @@ use tracing_subscriber::EnvFilter;
 /// `FLEET_LOGIN_COMMANDS` (login allow-list, default none), `FLEET_SHELL_IDLE_TIMEOUT_SECONDS`
 /// (default 1800), `FLEET_AGENT_USAGE_CACHE_SECONDS` (plan limits per credential, default 300),
 /// `FLEET_AGENT_CLAUDE_LIMITS_URL` / `FLEET_AGENT_CLAUDE_PROBE_URL` (default `off`) /
-/// `FLEET_AGENT_CLAUDE_PROBE_MODEL` / `FLEET_AGENT_OPENCODE_GO_URL` (`off` disables one),
+/// `FLEET_AGENT_CLAUDE_PROBE_MODEL` / `FLEET_AGENT_OPENCODE_GO_URL` /
+/// `FLEET_AGENT_COPILOT_USAGE_URL` (`off` disables one),
 /// `FLEET_AGENT_MIN_FREE_PERCENT` (automatic workspace cleanup at task start below this share of
 /// free space on the workspaces disk or Docker's data disk, default 33, always on: 1–90),
 /// `FLEET_AGENT_DOCKER_UNUSED_DAYS` (at that cleanup, first remove Docker containers / images /
@@ -152,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     set(&mut ep.claude_probe_url, "FLEET_AGENT_CLAUDE_PROBE_URL");
     set(&mut ep.claude_probe_model, "FLEET_AGENT_CLAUDE_PROBE_MODEL");
     set(&mut ep.go_url, "FLEET_AGENT_OPENCODE_GO_URL");
+    set(&mut ep.copilot_url, "FLEET_AGENT_COPILOT_USAGE_URL");
     state.usage_sources = usage::Sources {
         home: state.home.clone(),
         claude_config_dir: env("CLAUDE_CONFIG_DIR").map(Into::into),

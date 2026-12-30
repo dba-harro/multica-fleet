@@ -67,7 +67,32 @@ fn cookie(s: &Session) -> String {
         .to_string()
 }
 
+fn enc(v: serde_json::Value) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(v.to_string())
+}
+
 async fn kube() -> MockServer {
+    // agent profiles: gitea and other clash on X, docs fits with both
+    kube_with_profiles(json!({
+                "gitea.json": enc(json!({"description": "Gitea", "envSets": ["user-gitea"], "mcpServers": ["gitea"]})),
+                "other.json": enc(json!({"envSets": ["user-other"]})),
+                "docs.json": enc(json!({"envSets": ["user-docs"]})),
+                // the account's own env sets, picked by the profiles above
+                "user-envsets.map": enc(json!({
+                    "gitea": {"vars": {"X": "1"}},
+                    "other": {"vars": {"X": "2"}},
+                    "docs": {"vars": {"Y": "y"}}
+                })),
+                "sub_claude_max.json": enc(json!({"harness": "claude", "vars": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-secret"}})),
+                "sub_codex_cx.json": enc(json!({"harness": "codex", "vars": {"OPENAI_API_KEY": "k"}})),
+                // which agent uses what (the machine looks up MULTICA_AGENT_ID here)
+                "agents.map": enc(json!({"ag-1": {"subscription": "", "profiles": ["user-gitea", "user-gone"]}}))
+            })).await
+}
+
+/// The cluster with this data in the account's agent profiles Secret.
+async fn kube_with_profiles(profiles: serde_json::Value) -> MockServer {
     let mut web = common::machine("web", "Online", false, &[]);
     web["status"]["runtimes"] = json!([{"id": "rt-1", "workspaceId": "ws-1"}]);
     let k = common::kube_with(
@@ -85,30 +110,12 @@ async fn kube() -> MockServer {
         .with_priority(1)
         .mount(&k)
         .await;
-    // agent profiles: gitea and other clash on X, docs fits with both
-    use base64::Engine;
-    let enc =
-        |v: serde_json::Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
     Mock::given(method("GET"))
         .and(path("/api/v1/namespaces/fleet-system/secrets/envp-alice-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "apiVersion": "v1", "kind": "Secret",
             "metadata": {"name": "envp-alice-1", "namespace": "fleet-system"},
-            "data": {
-                "gitea.json": enc(json!({"description": "Gitea", "envSets": ["user-gitea"], "mcpServers": ["gitea"]})),
-                "other.json": enc(json!({"envSets": ["user-other"]})),
-                "docs.json": enc(json!({"envSets": ["user-docs"]})),
-                // the account's own env sets, picked by the profiles above
-                "user-envsets.map": enc(json!({
-                    "gitea": {"vars": {"X": "1"}},
-                    "other": {"vars": {"X": "2"}},
-                    "docs": {"vars": {"Y": "y"}}
-                })),
-                "sub_claude_max.json": enc(json!({"harness": "claude", "vars": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-secret"}})),
-                "sub_codex_cx.json": enc(json!({"harness": "codex", "vars": {"OPENAI_API_KEY": "k"}})),
-                // which agent uses what (the machine looks up MULTICA_AGENT_ID here)
-                "agents.map": enc(json!({"ag-1": {"subscription": "", "profiles": ["user-gitea", "user-gone"]}}))
-            }
+            "data": profiles
         })))
         .with_priority(1)
         .mount(&k)
@@ -329,7 +336,7 @@ async fn agents_on_own_machines() {
     // the page does not wait for model discovery: each form loads its dropdown when it opens
     // (and again when its CLI changes); until then the current model stays selected
     assert!(
-        body.contains(r#"data-models="/agents/models?ws=ws-1" data-runtime="rt-1" data-current="opus" data-thinking-current="" data-shared-fixed=""><select name="model"><option value="">Default of the CLI</option><option value="opus" selected>"#),
+        body.contains(r#"data-models="/agents/models?ws=ws-1" data-runtime="rt-1" data-current="opus" data-thinking-current="" data-shared-fixed="" data-subscription-id=""><select name="model"><option value="">Default of the CLI</option><option value="opus" selected>"#),
         "{body}"
     );
     assert!(
@@ -594,6 +601,70 @@ async fn agents_on_own_machines() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// A picked GitHub Copilot subscription lists only the models its plan/enterprise enables: the
+/// machine's current login file first, the stored copy when the machine does not answer.
+#[tokio::test]
+async fn copilot_subscription_limits_the_model_list() {
+    let login = |ids: &[&str]| {
+        json!({"github-copilot": {"type": "oauth", "refresh": "ghu_x",
+               "enterpriseUrl": "acme.ghe.com", "availableModelIds": ids}})
+        .to_string()
+    };
+    let sub =
+        json!({"harness": "pi", "machine": "web", "vars": {"PI_AUTH_JSON": login(&["gpt-a"])}});
+    let k = kube_with_profiles(json!({"sub_pi_gh.json": enc(sub)})).await;
+    let m = multica().await;
+    Mock::given(method("POST"))
+        .and(path("/api/runtimes/rt-1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "req-1", "runtime_id": "rt-1", "status": "completed", "supported": true,
+            "models": [
+                {"id": "github-copilot/gpt-a", "provider": "github-copilot"},
+                {"id": "github-copilot/gpt-b", "provider": "github-copilot"},
+                {"id": "github-copilot/gpt-c", "provider": "github-copilot"}
+            ]
+        })))
+        .with_priority(1)
+        .mount(&m)
+        .await;
+    let agent = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/login-file"))
+        .and(wiremock::matchers::query_param("sub", "pi_gh"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"content": login(&["gpt-b"])})),
+        )
+        .up_to_n_times(1)
+        .mount(&agent)
+        .await;
+    let s = Session::new(
+        "kanidm",
+        "sub-1",
+        "a@x",
+        "Alice",
+        false,
+        Duration::from_secs(600),
+    );
+    let offered = async |query: &str| {
+        let (st, _, body) = call(
+            app_with_agent(&k.uri(), &m.uri(), Some(agent.uri())),
+            Request::get(format!("/agents/models?ws=ws-1&runtime=rt-1{query}"))
+                .header(header::COOKIE, cookie(&s))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        ["gpt-a", "gpt-b", "gpt-c"]
+            .into_iter()
+            .filter(|id| body.contains(&format!(r#"value="github-copilot/{id}""#)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offered("&subscription=pi_gh").await, ["gpt-b"]);
+    assert_eq!(offered("&subscription=pi_gh").await, ["gpt-a"]);
+    assert_eq!(offered("").await.len(), 3);
 }
 
 #[tokio::test]

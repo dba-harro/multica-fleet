@@ -1,5 +1,5 @@
 //! Usage (`/usage`): how much of each plan's limit windows is used and when they reset — Claude
-//! 5 hours and week, OpenCode Go 5 hours, week and month. Nothing else: token counts of the
+//! 5 hours and week, OpenCode Go 5 hours, week and month, GitHub Copilot's monthly quota. Nothing else: token counts of the
 //! harnesses are not shown (HOME-51).
 //!
 //! Subscriptions (`crate::subscriptions`) come first: the plan limits of each configured
@@ -126,6 +126,8 @@ pub struct MachineUsage {
     pub claude_error: Option<String>,
     pub go: Vec<GroupView>,
     pub go_error: Option<String>,
+    pub copilot: Vec<GroupView>,
+    pub copilot_error: Option<String>,
 }
 
 impl MachineUsage {
@@ -139,6 +141,8 @@ impl MachineUsage {
             claude_error: None,
             go: vec![],
             go_error: None,
+            copilot: vec![],
+            copilot_error: None,
         }
     }
 
@@ -150,6 +154,8 @@ impl MachineUsage {
             || self.go_error.is_some()
             || !self.claude.is_empty()
             || !self.go.is_empty()
+            || self.copilot_error.is_some()
+            || !self.copilot.is_empty()
     }
 }
 
@@ -159,7 +165,8 @@ fn window_views(windows: &[Window], now: f64) -> Vec<WindowView> {
         .filter(|w| plan_limits::SHOWN.contains(&w.id.as_str()))
         .map(|w| {
             let percent = w.percent.clamp(0.0, 100.0);
-            let rate_limited = w.status == "rate-limited" || percent >= 100.0;
+            let overage = w.status == plan_limits::OVERAGE;
+            let rate_limited = !overage && (w.status == "rate-limited" || percent >= 100.0);
             let level = if rate_limited {
                 "full"
             } else if percent >= 80.0 {
@@ -171,14 +178,19 @@ fn window_views(windows: &[Window], now: f64) -> Vec<WindowView> {
                 .resets_at
                 .map(|t| format!("resets in {} ({})", duration(t - now), fmt_time(t)))
                 .unwrap_or_default();
-            let hint = if rate_limited {
-                if reset.is_empty() {
-                    "limit reached".to_string()
-                } else {
-                    format!("limit reached · {reset}")
-                }
+            let state = if rate_limited {
+                "limit reached"
+            } else if overage {
+                "included quota used up, further use is billed"
+            } else if w.status == plan_limits::UNLIMITED {
+                "unlimited"
             } else {
-                reset
+                ""
+            };
+            let hint = match (state, reset.is_empty()) {
+                ("", _) => reset,
+                (_, true) => state.to_string(),
+                _ => format!("{state} · {reset}"),
             };
             WindowView {
                 label: if w.label.is_empty() {
@@ -259,7 +271,7 @@ pub struct UsageName {
 /// subscription without a key to ask).
 pub struct SubscriptionUsage {
     pub names: Vec<UsageName>,
-    /// `(collector, limits)`: "Plan limits" (Claude), "OpenCode Go".
+    /// `(collector, limits)`: "Plan limits" (Claude), "OpenCode Go", "GitHub Copilot".
     pub groups: Vec<(&'static str, GroupView)>,
     pub note: Option<String>,
 }
@@ -289,7 +301,7 @@ struct KeyUsage {
 
 fn subscription_note(sub: &crate::subscriptions::Subscription) -> String {
     if matches!(sub.harness.as_str(), "claude" | "pi" | "omp") {
-        "No plan limits to show for this credential (only Claude subscription logins and OpenCode Go keys have them; a `claude setup-token` token cannot read plan limits).".to_string()
+        "No plan limits to show for this credential (only Claude subscription logins, OpenCode Go keys and GitHub Copilot logins have them; a `claude setup-token` token cannot read plan limits).".to_string()
     } else {
         format!("No usage source for {} yet.", sub.harness_label())
     }
@@ -315,6 +327,10 @@ pub fn subscription_usage(
         .iter()
         .flat_map(|p| parse_list::<LimitGroup>(p.get("opencode_go")).0)
         .collect();
+    let copilot_payloads: Vec<LimitGroup> = payloads
+        .iter()
+        .flat_map(|p| parse_list::<LimitGroup>(p.get("github_copilot")).0)
+        .collect();
     let mut keys: Vec<KeyUsage> = vec![];
     let mut key_index: std::collections::BTreeMap<(Kind, String), usize> =
         std::collections::BTreeMap::new();
@@ -327,6 +343,7 @@ pub fn subscription_usage(
             let label = match kind {
                 Kind::Claude => crate::limits::CLAUDE_LABEL,
                 Kind::Go => crate::limits::GO_LABEL,
+                Kind::Copilot => crate::limits::COPILOT_LABEL,
             };
             let idx = match key_index.get(&(kind, cred.clone())) {
                 Some(&i) => i,
@@ -362,6 +379,7 @@ pub fn subscription_usage(
             let machine = match kind {
                 Kind::Claude => &claude_payloads,
                 Kind::Go => &go_payloads,
+                Kind::Copilot => &copilot_payloads,
             };
             acc.found.extend(
                 machine
@@ -418,11 +436,14 @@ pub fn machine_usage(machine: &str, display_name: &str, payload: &Value, now: f6
     };
     let (claude_groups, claude_error) = parse_list::<LimitGroup>(payload.get("claude_limits"));
     let (go_groups, go_error) = parse_list::<LimitGroup>(payload.get("opencode_go"));
+    let (copilot_groups, copilot_error) = parse_list::<LimitGroup>(payload.get("github_copilot"));
     MachineUsage {
         claude: group_views(&own(claude_groups), "", now),
         claude_error,
         go: group_views(&own(go_groups), "", now),
         go_error,
+        copilot: group_views(&own(copilot_groups), "", now),
+        copilot_error,
         ..MachineUsage::empty(machine, display_name)
     }
 }
@@ -746,6 +767,40 @@ mod tests {
         assert_eq!(u[0].names.len(), 2);
         assert_eq!(u[0].groups.len(), 1);
         assert_eq!(u[0].groups[0].1.windows[0].percent_text, "17%");
+    }
+
+    #[test]
+    fn copilot_quota_of_subscriptions_and_machine_logins() {
+        let now = 1797268800.0;
+        let sub = crate::subscriptions::Subscription {
+            id: "pi_gh".into(),
+            name: "gh".into(),
+            harness: "pi".into(),
+            vars: std::collections::BTreeMap::from([(
+                "PI_AUTH_JSON".to_string(),
+                r#"{"github-copilot": {"type": "oauth", "refresh": "ghu_x", "enterpriseUrl": "acme.ghe.com"}}"#
+                    .to_string(),
+            )]),
+            ..Default::default()
+        };
+        let group = |source: &str, percent: f64, status: &str| {
+            json!({"sources": [source], "checked_at": now, "windows": [
+                {"id": "premium_interactions", "label": "Premium requests",
+                 "percent": percent, "status": status}]})
+        };
+        let payload = json!({"github_copilot": [
+            group("agent profile sub_pi_gh", 100.0, "overage"),
+            group("pi", 0.0, "unlimited"),
+        ]});
+        let u = subscription_usage(&[sub], &Default::default(), &[&payload], now);
+        assert_eq!(u[0].groups[0].0, "GitHub Copilot");
+        let w = &u[0].groups[0].1.windows[0];
+        assert_eq!((w.level, w.percent_text.as_str()), ("high", "100%"));
+        assert!(w.hint.contains("further use is billed"));
+        let m = machine_usage("web", "web", &payload, now);
+        assert!(m.has_content());
+        assert_eq!(m.copilot.len(), 1);
+        assert_eq!(m.copilot[0].windows[0].hint, "unlimited");
     }
 
     #[test]
